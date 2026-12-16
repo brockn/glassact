@@ -257,6 +257,9 @@ public final class AgentSocketClient {
     private let fd: Int32
     private var buffer = [UInt8]()
     private var nextID = 1
+    /// Sent with every command unless it sets them itself (e.g. which of
+    /// the Viewer's sessions it's for).
+    public var defaultArgs: [String: Any] = [:]
 
     public init(path: URL, timeout: Double = 30) throws {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
@@ -282,6 +285,7 @@ public final class AgentSocketClient {
     public func call(_ op: String, _ args: [String: Any] = [:]) throws -> [String: Any] {
         let id = nextID
         nextID += 1
+        let args = args.merging(defaultArgs) { mine, _ in mine }
         var data = try JSONSerialization.data(withJSONObject: ["id": id, "op": op, "args": args])
         data.append(0x0A)
         try data.withUnsafeBytes { raw in

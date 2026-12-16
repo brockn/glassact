@@ -509,6 +509,27 @@ final class ViewerSettings {
         }
     }
 
+    private static let shareClipboardKey = "glassact.viewer.shareClipboardBetweenHosts"
+    /// With several sessions open: one clipboard for all of them, so text
+    /// copied on one host can be pasted on another. Off by default: each
+    /// host gets only what was copied on this Mac (or on itself).
+    var shareClipboardBetweenHosts: Bool = UserDefaults.standard.bool(forKey: ViewerSettings.shareClipboardKey) {
+        didSet { UserDefaults.standard.set(shareClipboardBetweenHosts, forKey: Self.shareClipboardKey) }
+    }
+
+    private static let hearAllSessionsKey = "glassact.viewer.hearAllSessions"
+    static let hearAllSessionsChanged = Notification.Name("glassact.viewer.hearAllSessionsChanged")
+    /// With several sessions open: play every host's sound, not just the
+    /// one in front. Off by default (the others play silence and drop to
+    /// the Low bitrate while they're in the background).
+    var hearAllSessions: Bool = UserDefaults.standard.bool(forKey: ViewerSettings.hearAllSessionsKey) {
+        didSet {
+            guard hearAllSessions != oldValue else { return }
+            UserDefaults.standard.set(hearAllSessions, forKey: Self.hearAllSessionsKey)
+            NotificationCenter.default.post(name: Self.hearAllSessionsChanged, object: nil)
+        }
+    }
+
     /// Snapshot of all connection defaults applied to new hosts.
     var defaultConnectionSettings: ConnectionSettings {
         ConnectionSettings(

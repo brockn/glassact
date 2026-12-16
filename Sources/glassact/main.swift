@@ -74,7 +74,9 @@ let usage = """
       glassact sessions                   list running sessions
       glassact status                     connection, screen size, whether input is accepted
       glassact forget HOST[:PORT]         forget a remembered host key
-      Use --session viewer to drive Glass Act Viewer's live session (enable it in Viewer › Settings).
+      glassact viewer-sessions            list the sessions open in Glass Act Viewer
+      Use --session viewer to drive Glass Act Viewer's session in front (enable it in Viewer › Settings),
+      or --session viewer:N for its session N (from viewer-sessions).
 
     Look
       glassact screenshot [-o FILE] [--region x,y,w,h] [--no-settle]
@@ -142,7 +144,7 @@ func describeStatus(_ s: [String: Any]) -> String {
 }
 
 func client(_ p: Parsed) throws -> AgentSocketClient {
-    try AgentSocketClient(path: try AgentLauncher.socket(for: p.options["session"]), timeout: 120)
+    try AgentLauncher.client(for: p.options["session"])
 }
 
 func runDaemon(_ p: Parsed) throws -> Never {
@@ -253,7 +255,7 @@ func run() throws {
         }
     case "disconnect":
         let name = p.options["session"] ?? "default"
-        guard name != "viewer" else { throw Usage("the Viewer's session is the person's — close it in Glass Act Viewer") }
+        guard name != "viewer", AgentLauncher.viewerSession(in: name) == nil else { throw Usage("the Viewer's session is the person's — close it in Glass Act Viewer") }
         _ = try AgentSocketClient(path: try AgentLauncher.socket(for: name)).call("disconnect")
         if !json { print("disconnected") }
     case "sessions":
@@ -263,6 +265,19 @@ func run() throws {
         } else {
             print(all.isEmpty ? "no sessions" : all.map { "\($0.name)\t\(describeStatus($0.status).replacingOccurrences(of: "\n", with: "; "))" }
                 .joined(separator: "\n"))
+        }
+    case "viewer-sessions":
+        let r = try AgentSocketClient(path: try AgentLauncher.socket(for: "viewer"), timeout: 10).call("viewer_sessions")
+        let list = r["sessions"] as? [[String: Any]] ?? []
+        emit(r, json: json) {
+            list.isEmpty ? "Glass Act Viewer has no sessions open" : list.map { s in
+                var line = "viewer:\(s["session"] ?? "?")\t\(s["name"] ?? "")\t\(s["address"] ?? "")"
+                if (s["connected"] as? Bool) != true { line += "\t(reconnecting)" }
+                if (s["focused"] as? Bool) == true { line += "\t(in front)" }
+                if (s["default"] as? Bool) == true { line += "\t(default for --session viewer)" }
+                if (s["agent_active"] as? Bool) == true { line += "\t(agent active)" }
+                return line
+            }.joined(separator: "\n")
         }
     case "status":
         let r = try client(p).call("status")

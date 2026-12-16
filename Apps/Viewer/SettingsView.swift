@@ -204,6 +204,18 @@ struct SettingsView: View {
             }
 
             Section {
+                Toggle("Share the clipboard between hosts", isOn: $settings.shareClipboardBetweenHosts)
+                Toggle("Play sound from every session", isOn: $settings.hearAllSessions)
+            } header: {
+                Text("Several Sessions")
+            } footer: {
+                Text("With more than one Mac open, only the session in front shares the clipboard and plays sound. "
+                     + "Share the clipboard to copy on one host and paste on another; play every session’s sound to "
+                     + "hear the ones behind too (otherwise they send lower-quality sound to save bandwidth).")
+                    .settingsFooter()
+            }
+
+            Section {
                 Toggle("Allow agents to use this session", isOn: $settings.allowAgents)
             } header: {
                 Text("Agents")
@@ -211,6 +223,8 @@ struct SettingsView: View {
                 Text("Lets AI agents on this Mac — the glassact command, or an MCP client like Claude — see and use "
                      + "the Mac you’re connected to, through this window. You’ll see when one is active, your own "
                      + "input always comes first, and Connection › Stop Agent ends it. "
+                     + "With several sessions open, an agent uses the one in front unless it names one "
+                     + "(glassact --session viewer:<n>; glassact viewer-sessions lists them). "
                      + "Connect one with: glassact mcp (attach_viewer), or glassact --session viewer …")
                     .settingsFooter()
             }

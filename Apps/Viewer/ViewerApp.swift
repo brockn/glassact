@@ -164,6 +164,11 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         systemShortcutTap.onEvent = { detail in
             SessionLog.shared.write("system_shortcuts", detail)
         }
+        NotificationCenter.default.addObserver(forName: ViewerSettings.hearAllSessionsChanged, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                for session in self?.sessions ?? [] { session.audioPolicyChanged() }
+            }
+        }
         NotificationCenter.default.addObserver(forName: ViewerSettings.sendSystemShortcutsChanged, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
@@ -306,7 +311,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     @objc private func sendLogsToHost() {
-        guard let controller = (frontSession ?? focusedSession)?.controller else {
+        let session = frontSession ?? focusedSession
+        guard let session, let controller = session.controller else {
             model.notice = .init(kind: .info, text: "Connect to a host first, then send it your logs.")
             showConnectWindow()
             return
@@ -315,11 +321,15 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         let dir = SessionLog.shared.url.deletingLastPathComponent()
         let cutoff = Date().addingTimeInterval(-24 * 3600)
         let (target, hostKey) = (controller.logTarget, controller.uploadHostKey)
-        // This launch's log goes too, unless another host had a session in
-        // it (several sessions at once): that host's details stay off this one.
+        // This launch's log goes too. With another host's session in it
+        // (several sessions at once), only this session's lines and the
+        // app's own go: a copy, under the same name, without the other
+        // hosts' addresses, keys and session details.
+        var currentLog = SessionLog.shared.url
         let currentLogIsShareable = Self.logIsOnlyAbout(SessionLog.shared.url, target: target, hostKey: hostKey)
-        if !currentLogIsShareable {
-            note("this launch's log also covers other hosts' sessions, so it isn't sent")
+        if !currentLogIsShareable, let filtered = Self.sessionOnlyCopy(of: currentLog, session: session.id) {
+            note("this launch's log covers other hosts' sessions too: sending only this session's lines")
+            currentLog = filtered
         }
         let files = ((try? FileManager.default.contentsOfDirectory(
             at: dir, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey])) ?? [])
@@ -327,10 +337,11 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             .compactMap { url -> (URL, Date, Int)? in
                 let v = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
                 guard let date = v?.contentModificationDate, date >= cutoff,
-                      url == SessionLog.shared.url ? currentLogIsShareable
-                                                   : Self.logIsOnlyAbout(url, target: target, hostKey: hostKey)
+                      url == SessionLog.shared.url || Self.logIsOnlyAbout(url, target: target, hostKey: hostKey)
                 else { return nil }
-                return (url, date, v?.fileSize ?? 0)
+                guard url == SessionLog.shared.url else { return (url, date, v?.fileSize ?? 0) }
+                let size = (try? currentLog.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+                return (currentLog, date, size)
             }
             .sorted { $0.1 > $1.1 }
         // Crash and hang reports first (newest first, any age: there are at
@@ -353,12 +364,29 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             picked.append(url)
             budget -= size
         }
-        if currentLogIsShareable, !picked.contains(SessionLog.shared.url) { picked.insert(SessionLog.shared.url, at: 0) }
+        if !picked.contains(currentLog) { picked.insert(currentLog, at: 0) }
         SessionLog.shared.write("log_upload", "files=\(picked.count) already_sent=\(skipped)")
         controller.sendLogs(picked, onFileSent: { name, size in
             MainActor.assumeIsolated { Self.noteUploadedLog(name, size: size, for: hostKey) }
         }) { [weak self] text in
             MainActor.assumeIsolated { self?.note(text) } // delivered on main
+        }
+    }
+
+    /// `url` with only `session`'s lines and untagged ones, written to a
+    /// fresh temporary folder under the same file name (the Host files
+    /// uploads by name).
+    private static func sessionOnlyCopy(of url: URL, session: Int) -> URL? {
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("log-upload-\(UUID().uuidString)", isDirectory: true)
+        let copy = dir.appendingPathComponent(url.lastPathComponent)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try SessionLogFilter.onlySession(session, in: text).write(to: copy, atomically: true, encoding: .utf8)
+            return copy
+        } catch {
+            return nil
         }
     }
 
@@ -692,6 +720,13 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             item("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m"),
             item("Zoom", #selector(NSWindow.performZoom(_:))),
             .separator(),
+            // The two key equivalents a session window keeps from its host
+            // (SessionShortcuts), so the keyboard can always switch sessions.
+            item("Next Session", #selector(selectNextSession), SessionShortcuts.next,
+                 [.command, .control], target: self),
+            item("Previous Session", #selector(selectPreviousSession), SessionShortcuts.previous,
+                 [.command, .control], target: self),
+            .separator(),
             item("Bring All to Front", #selector(NSApplication.arrangeInFront(_:)), target: NSApp),
         ])
         NSApp.windowsMenu = window
@@ -716,6 +751,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             return (frontSession ?? focusedSession)?.controller != nil
         case #selector(stopAgent):
             return sessions.contains { $0.agentActive }
+        case #selector(selectNextSession), #selector(selectPreviousSession):
+            return sessions.filter { $0.hasWindow }.count > 1
         case #selector(copyViewerFingerprint):
             return !viewerFingerprint.isEmpty
         case #selector(showNewConnectionSheet):
@@ -898,11 +935,15 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
         // A host already open comes to the front instead: a host shows one
         // viewer at a time, so a second session would only bump the first.
-        let normalized = HostEndpoint.normalizeHost(host)
-        if let open = sessions.first(where: {
-            (HostEndpoint.normalizeHost($0.target.host) == normalized && $0.target.port == port)
-                || (model.activeHostID != nil && $0.target.activeHostID == model.activeHostID)
-        }) {
+        // The same Mac by another address (its IP and its .local name) is
+        // caught by the key it presented last time.
+        let savedKey = model.activeHostID.flatMap { id in savedHosts.hosts.first { $0.id == id }?.fingerprint }
+        let candidate = MultiSession.Candidate(
+            host: host, port: port,
+            hostKey: SavedHost.normalizeFingerprint(model.hostKey) ?? savedKey ?? knownHosts.fingerprint(host: host, port: port),
+            savedHostID: model.activeHostID)
+        if let id = MultiSession.duplicate(of: candidate, among: sessions.map { $0.policyEntry }),
+           let open = sessions.first(where: { $0.id == id }) {
             model.notice = .init(kind: .info, text: "Already connected to “\(open.sessionName)”.")
             open.bringToFront()
             return
@@ -919,12 +960,73 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         session.dial()
     }
 
+    /// Another open session already shows the Mac `session` just reached
+    /// (the same key under an address the check before dialing didn't know).
+    func openDuplicate(of session: SessionWindowController) -> SessionWindowController? {
+        let entry = session.policyEntry
+        let candidate = MultiSession.Candidate(host: entry.host, port: entry.port, hostKey: entry.hostKey,
+                                               savedHostID: entry.savedHostID)
+        guard let id = MultiSession.duplicate(of: candidate, among: sessions.map { $0.policyEntry }, excluding: session.id)
+        else { return nil }
+        return sessions.first { $0.id == id }
+    }
+
+    /// The shared clipboard bookkeeping (Settings › Share the clipboard between hosts).
+    let clipboardLedger = ClipboardLedger()
+
+    /// Show an alert about a session that ended without a modal run loop
+    /// (which would stall every other session's timers): as a sheet on the
+    /// connect window (brought up as `surfaceConnectWindow` does), else on
+    /// the window in front; app-modal only with no window to hang it on.
+    func presentAlert(_ alert: NSAlert, completion: @escaping @MainActor (NSApplication.ModalResponse) -> Void) {
+        surfaceConnectWindow()
+        let candidates = [connectWindow, frontSession?.anyWindow, NSApp.keyWindow]
+        if let window = candidates.compactMap({ $0 }).first(where: { $0.isVisible && $0.attachedSheet == nil }) {
+            alert.beginSheetModal(for: window) { response in
+                MainActor.assumeIsolated { completion(response) }
+            }
+        } else {
+            completion(alert.runModal())
+        }
+    }
+
+    /// A session ended for a reason to read: show it in the connect window.
+    /// With another session's window in use, the connect window comes up
+    /// behind it, without taking the keyboard, and the Dock icon bounces once.
+    func surfaceConnectWindow() {
+        guard !isUninstalling else { return }
+        if let key = NSApp.keyWindow, sessions.contains(where: { $0.anyWindow === key }) {
+            if connectWindow == nil { showConnectWindow(); return }
+            connectWindow?.order(.below, relativeTo: key.windowNumber)
+            NSApp.requestUserAttention(.informationalRequest)
+        } else {
+            showConnectWindow()
+        }
+    }
+
+    /// Window ▸ Next Session / Previous Session.
+    @objc private func selectNextSession() { cycleSessions(forward: true) }
+    @objc private func selectPreviousSession() { cycleSessions(forward: false) }
+
+    private func cycleSessions(forward: Bool) {
+        let current = frontSession ?? focusedSession
+        guard let id = MultiSession.cycle(from: current?.id, in: sessions.map { $0.policyEntry }, forward: forward),
+              let next = sessions.first(where: { $0.id == id }) else { return }
+        next.bringToFront()
+    }
+
+    /// Two open hosts with the same name: their windows add the address.
+    func updateSessionTitles() {
+        let clashing = MultiSession.needsAddressInTitle(sessions.map { $0.policyEntry })
+        for session in sessions { session.setTitleNeedsAddress(clashing.contains(session.id)) }
+    }
+
     /// The session the menus act on: the one whose window is in front (or
     /// whose dial the connect window shows, while that's in front).
     private var frontSession: SessionWindowController? {
         for window in [NSApp.keyWindow, NSApp.mainWindow].compactMap({ $0 }) {
             let window = window.sheetParent ?? window
-            if let session = sessions.first(where: { $0.canvasWindow === window }) { return session }
+            if let session = sessions.first(where: { $0.anyWindow === window }) { return session }
             if window === connectWindow, let connectOwner { return connectOwner }
         }
         return nil
@@ -932,7 +1034,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     /// The session whose window has the keyboard right now.
     private var keySession: SessionWindowController? {
-        sessions.first { $0.canvasWindow?.isKeyWindow == true }
+        sessions.first { $0.anyWindow?.isKeyWindow == true }
     }
 
     /// Connection › Disconnect: the front session.
@@ -948,18 +1050,21 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             connectOwner = nil
             model.phase = .idle
         }
-        if focusedSession === session {
-            setFocus(sessions.last(where: { $0.canvasWindow != nil }) ?? sessions.last)
-        }
+        let fallback = MultiSession.focus(afterEnding: session.id, focused: focusedSession?.id,
+                                          remaining: sessions.map { $0.policyEntry })
+        setFocus(sessions.first { $0.id == fallback })
         updateAgentSharing()
         updateSystemShortcutCapture()
+        updateSessionTitles()
         guard !isUninstalling else { return }
         // Back to the connect window, unless other sessions are still on screen.
-        if !sessions.contains(where: { $0.canvasWindow != nil }) { showConnectWindow() }
+        if !sessions.contains(where: { $0.hasWindow }) { showConnectWindow() }
     }
 
     func sessionDidOpenWindow(_ session: SessionWindowController) {
         if focusedSession == nil { setFocus(session) }
+        updateSessionTitles()
+        publishAgentRoster()
         installDisplaysMenuItem()
         updateSystemShortcutCapture()
     }
@@ -996,7 +1101,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// A new session window opens a step down and right of the last one,
     /// not on top of it.
     func cascade(_ window: NSWindow) {
-        guard let last = sessions.last(where: { $0.canvasWindow != nil && $0.canvasWindow !== window })?.canvasWindow
+        guard let last = sessions.last(where: { $0.anyWindow != nil && $0.anyWindow !== window })?.anyWindow
         else { return }
         window.setFrameTopLeftPoint(NSPoint(x: last.frame.minX + 26, y: last.frame.maxY - 26))
         if let screen = window.screen ?? last.screen {
@@ -1021,13 +1126,57 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     // MARK: - Agents (Settings › Agents)
 
-    /// The driver agents reach through the socket (swapped per dial and
-    /// as the focus moves).
+    /// The drivers agents reach through the socket: the default one
+    /// (swapped per dial and as the focus moves) and every session's, for
+    /// a command that names its session (`viewer_session`). Read on the
+    /// socket's thread, so behind a lock.
     private final class AgentTarget: @unchecked Sendable {
+        struct Listed {
+            var id: Int
+            var name: String
+            var address: String
+            var focused: Bool
+            var agentActive: Bool
+            var driver: AgentDriver?
+        }
         private let lock = NSLock()
         private var current: AgentDriver?
+        private var currentID: Int?
+        private var listed: [Listed] = []
         var driver: AgentDriver? { lock.withLock { current } }
-        func set(_ driver: AgentDriver?) { lock.withLock { current = driver } }
+        func set(_ driver: AgentDriver?, id: Int?) { lock.withLock { current = driver; currentID = id } }
+        func setRoster(_ roster: [Listed]) { lock.withLock { listed = roster } }
+
+        /// `viewer_sessions`: what's open, and which one gets commands that
+        /// don't name a session.
+        func roster() -> [String: Any] {
+            lock.withLock {
+                ["sessions": listed.map { s -> [String: Any] in
+                    ["session": s.id, "name": s.name, "address": s.address, "focused": s.focused,
+                     "agent_active": s.agentActive, "connected": s.driver != nil,
+                     "default": s.id == currentID]
+                }]
+            }
+        }
+
+        func driver(for session: Int) -> AgentDriver? {
+            lock.withLock { listed.first { $0.id == session }?.driver }
+        }
+
+        func hasSession(_ session: Int) -> Bool {
+            lock.withLock { listed.contains { $0.id == session } }
+        }
+    }
+
+    /// Keep the agents' list of sessions current.
+    private func publishAgentRoster() {
+        let allowed = settings.allowAgents
+        agentTarget.setRoster(sessions.map { session in
+            AgentTarget.Listed(id: session.id, name: session.sessionName,
+                               address: HostEndpoint(host: session.target.host, port: session.target.port).displayAddress,
+                               focused: session.isFocused, agentActive: session.agentActive,
+                               driver: allowed ? session.controller?.agentDriver : nil)
+        })
     }
 
     /// Serve `viewer.sock` while agents are allowed, pointed at a session's
@@ -1039,6 +1188,20 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         if allowed, agentServer == nil {
             let target = agentTarget
             let server = AgentSocketServer(path: AgentPaths.viewerSocket) { op, args in
+                if op == "viewer_sessions" { return target.roster() }
+                // A command can name its session (`glassact --session viewer:<n>`).
+                if let named = AgentDriver.viewerSessionArgument(args) {
+                    guard target.hasSession(named) else {
+                        throw AgentDriver.Failure("Glass Act Viewer has no session \(named) (see viewer_sessions)")
+                    }
+                    guard let driver = target.driver(for: named) else {
+                        if op == "status" { return ["connected": false, "via": "Glass Act Viewer", "session": named, "error": "session \(named) isn't connected right now"] }
+                        throw AgentDriver.Failure("Glass Act Viewer's session \(named) isn't connected right now")
+                    }
+                    var rest = args
+                    rest.removeValue(forKey: AgentDriver.viewerSessionKey)
+                    return try driver.perform(op, rest)
+                }
                 guard let driver = target.driver else {
                     if op == "status" { return ["connected": false, "via": "Glass Act Viewer", "error": "Glass Act Viewer isn't connected to a host"] }
                     throw AgentDriver.Failure("Glass Act Viewer isn't connected to a host")
@@ -1074,12 +1237,12 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// now keeps it, so a click into another window never moves an agent
     /// mid-task onto a different Mac.
     private func retargetAgents() {
-        if let current = agentTargetSession, current.agentActive, !current.ended {
-            // keep it
-        } else {
-            agentTargetSession = focusedSession ?? sessions.last
-        }
-        agentTarget.set(settings.allowAgents ? agentTargetSession?.controller?.agentDriver : nil)
+        let entries = sessions.map { $0.policyEntry }
+        let id = MultiSession.agentTarget(current: agentTargetSession.flatMap { $0.ended ? nil : $0.id },
+                                          focused: focusedSession?.id, entries: entries)
+        agentTargetSession = sessions.first { $0.id == id }
+        agentTarget.set(settings.allowAgents ? agentTargetSession?.controller?.agentDriver : nil, id: agentTargetSession?.id)
+        publishAgentRoster()
     }
 
     /// A session's agent started or stopped.

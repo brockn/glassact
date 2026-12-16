@@ -73,19 +73,32 @@ public final class MCPServer {
                 selected = options.name
                 return text(describe(status))
             case "attach_viewer":
-                let status = try AgentSocketClient(path: try AgentLauncher.socket(for: "viewer")).call("status")
-                selected = "viewer"
-                return text("Attached to Glass Act Viewer's live session.\n" + describe(status))
+                // With several sessions open, `session` picks one (from list_sessions).
+                let name = (args["session"] as? NSNumber).map { "viewer:\($0.intValue)" } ?? "viewer"
+                let status = try AgentLauncher.client(for: name, timeout: 30).call("status")
+                selected = name
+                return text("Attached to Glass Act Viewer's \(name == "viewer" ? "live session" : "session \(name.dropFirst(7))").\n"
+                            + describe(status))
             case "disconnect":
                 let session = selected
                 selected = nil
-                if session == "viewer" { return text("Detached from Glass Act Viewer's session (it stays connected).") }
+                if session == "viewer" || AgentLauncher.viewerSession(in: session) != nil { return text("Detached from Glass Act Viewer's session (it stays connected).") }
                 _ = try client().call("disconnect")
                 return text("Disconnected.")
             case "list_sessions":
                 let all = AgentLauncher.sessions()
-                return text(all.isEmpty ? "No agent sessions are running."
-                            : all.map { "\($0.name): \(describe($0.status))" }.joined(separator: "\n"))
+                var lines = all.map { "\($0.name): \(describe($0.status))" }
+                // The Viewer's sessions, each attachable by number.
+                if all.contains(where: { $0.name == "viewer" }),
+                   let r = try? AgentSocketClient(path: AgentPaths.viewerSocket, timeout: 2).call("viewer_sessions"),
+                   let list = r["sessions"] as? [[String: Any]], list.count > 1 {
+                    lines += list.map { s in
+                        "  viewer session \(s["session"] ?? "?"): \(s["name"] ?? "") (\(s["address"] ?? ""))"
+                            + ((s["default"] as? Bool) == true ? " — the default" : "")
+                            + " — attach_viewer with session \(s["session"] ?? "?")"
+                    }
+                }
+                return text(lines.isEmpty ? "No agent sessions are running." : lines.joined(separator: "\n"))
             case "screenshot", "zoom":
                 let r = try client().call(name, args)
                 return image(r)
@@ -110,7 +123,7 @@ public final class MCPServer {
     }
 
     private func client() throws -> AgentSocketClient {
-        try AgentSocketClient(path: try AgentLauncher.socket(for: selected), timeout: 120)
+        try AgentLauncher.client(for: selected)
     }
 
     private func describe(_ status: [String: Any]) -> String {
@@ -198,8 +211,9 @@ public final class MCPServer {
                                 "label": ["type": "string", "description": "how the host names this agent"],
                                 "session": ["type": "string", "description": "session name (default: default)"]],
                                required: ["host"])],
-        ["name": "attach_viewer", "description": "Use the session the person has open in Glass Act Viewer (they must allow agents in its Settings).",
-         "inputSchema": schema([:])],
+        ["name": "attach_viewer", "description": "Use the session the person has open in Glass Act Viewer (they must allow agents in its Settings). "
+            + "With several open, it's the one in front unless `session` names one (list_sessions shows their numbers).",
+         "inputSchema": schema(["session": ["type": "integer", "minimum": 1, "description": "which Viewer session (default: the one in front)"]])],
         ["name": "disconnect", "description": "End the headless session (or detach from Glass Act Viewer's).", "inputSchema": schema([:])],
         ["name": "list_sessions", "description": "List running agent sessions.", "inputSchema": schema([:])],
         ["name": "status", "description": "Connection state, screen size in agent coordinates, and whether input is accepted.", "inputSchema": schema([:])],

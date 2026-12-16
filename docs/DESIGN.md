@@ -1660,6 +1660,28 @@ down again (#165).
 count resets once a canvas is configured. A `.stopped` or `.hostKeyChanged`
 session never redials.
 
+**Several sessions (Mac Viewer).** Each open host has its own session and
+window (`SessionWindowController`); no new wire. A full-display session that
+drops keeps its window through the redial: its last picture stays, frozen,
+under a "Reconnecting…" notice with Disconnect, and the next connection asks
+for that window's size and presents into it, so it keeps its place, size and
+full screen (a one-window session closes and reopens as before). Its redial
+never takes the connect window, which stays free for other hosts. A new
+session window opens behind the one in use rather than taking the keyboard,
+and a session that ends for a reason to read brings the connect window up
+behind it with the reason; alerts are sheets, never a modal loop, which
+would stall the other sessions' main-run-loop timers. Connect brings an
+already-open host to the front instead (by saved host, address or the key
+it last presented; one whose key only shows in the handshake ends there,
+keeping the first). Window › Next / Previous Session (⌃⌘] / ⌃⌘[) are the
+only key equivalents a session window keeps from its host (`SessionShortcuts`).
+Two hosts with the same name get their address in the title. Only the focused
+session plays sound unless Settings › Play sound from every session; the
+others play silence and ask their host for the Low bitrate (the existing
+AUDIO_CONFIG) until they come forward. Help › Send Logs to Host sends, from
+a log that covers other sessions too, only this session's lines and the
+app's own (`SessionLogFilter`: lines tagged ` sid=<n>` or `[n]`).
+
 **Geometry:**
 - HELLO_OK may request a GeometryMode (§3.8). The host applies it, then
   re-offers HELLO with `geometryFinal`. If the geometry already matches, it
@@ -2398,7 +2420,9 @@ Apps/GlassActApps.xcodeproj
   HostNetworkService/      sandboxed XPC service (`Contents/XPCServices/HostNetworkService.xpc`, #35): links only GlassActHostNetwork
   GlassActAudio-Info.plist universal output-only HAL driver (`Contents/Library/Audio/Plug-Ins/HAL/GlassActAudio.driver`, empty entitlements/profile)
   Viewer/                  thin window shell over ViewerController + GlassActCanvasView: connect, HUD notices, settings;
-                           one SessionWindowController per open session (several hosts at once, each in its window)
+                           one SessionWindowController per open session (several hosts at once, each in its window;
+                           the rules — duplicates, focus, agents, titles, Next/Previous Session — are
+                           GlassActSession's MultiSession, under test)
   iPad/                    thin iPad Viewer (iPadOS 27) over ViewerController + GlassActShareView: connect, HUD controls, sheets
   Shared/                  both apps: About panel, MetricKit crash reporter (§13)
   Signing.xcconfig         (+ git-ignored Signing.local.xcconfig), release.sh
@@ -2692,9 +2716,12 @@ text change to the other side while a session runs. An item a password
 manager marks as concealed, transient or generated (the nspasteboard.org
 markers, `ClipboardSync`) stays on its own Mac in either direction. With
 several sessions open, the Mac Viewer syncs its one clipboard with the
-focused session only (`FocusGatedPasteboard`): a local copy made meanwhile
-goes to a session when it gets the focus, and an unfocused host's copies are
-dropped, so hosts never overwrite each other.
+focused session only (`FocusGatedPasteboard`, `MultiSession.swift`): a
+local copy made meanwhile goes to a session when it gets the focus. By
+default an unfocused host's copies are dropped and text one host put on the
+clipboard is never passed to another (`ClipboardLedger` remembers which
+session wrote it), so hosts never overwrite each other; Settings › Share the
+clipboard between hosts makes it one clipboard for all of them.
 
 **Updates** (Sparkle 2.10.0, `Apps/Shared/AppUpdater.swift`, `UpdateChannel`; RELEASING.md):
 - Stable updates (**Pre-release Updates = Off**) read GitHub's
@@ -2882,7 +2909,12 @@ automatic checks.
   `GLASSACT_VIEWER_BUNDLE_ID`. With several sessions open, the one socket
   drives the focused session (the window that was key last); a session an
   agent is using keeps the socket until the agent is done, so a click into
-  another window never moves an agent mid-task to another Mac.
+  another window never moves an agent mid-task to another Mac
+  (`MultiSession.agentTarget`). A command can name its session instead:
+  `viewer_session: <n>` in its arguments (`glassact --session viewer:<n>`,
+  MCP `attach_viewer` with `session`), and `viewer_sessions` lists them
+  (`glassact viewer-sessions`). Both are handled by the Viewer's socket, not
+  `AgentDriver`, and an older Viewer ignores the argument.
 
 **`AgentDriver`:**
 - Uses a computer-use vocabulary: screenshot, zoom, click, drag, scroll, key,

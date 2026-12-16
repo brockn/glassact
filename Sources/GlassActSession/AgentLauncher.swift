@@ -5,16 +5,21 @@ public import Foundation
 
 /// Finding and starting agent sessions — shared by the CLI and the MCP server.
 public enum AgentLauncher {
-    /// Which session to talk to: "viewer" (the Viewer app's live session), a
-    /// headless session's name, or nil = the default headless one if it's
+    /// Which session to talk to: "viewer" (the Viewer app's session in
+    /// front), "viewer:<n>" (the Viewer's session n, from `viewer-sessions`),
+    /// a headless session's name, or nil = the default headless one if it's
     /// running, else the Viewer app's.
     public static func socket(for session: String?) throws -> URL {
         if let session {
-            guard session == "viewer" || AgentPaths.isValidName(session) else {
+            if session.hasPrefix("viewer:"), viewerSession(in: session) == nil {
+                throw AgentSocketError("“\(session)” isn't a Viewer session — use viewer:<number>, from glassact viewer-sessions")
+            }
+            let isViewer = session == "viewer" || viewerSession(in: session) != nil
+            guard isViewer || AgentPaths.isValidName(session) else {
                 throw AgentSocketError("“\(session)” isn't a session name")
             }
-            let url = session == "viewer" ? AgentPaths.viewerSocket : AgentPaths.headlessSocket(session)
-            guard isAlive(url) else { throw AgentSocketError(notRunning(session)) }
+            let url = isViewer ? AgentPaths.viewerSocket : AgentPaths.headlessSocket(session)
+            guard isAlive(url) else { throw AgentSocketError(notRunning(isViewer ? "viewer" : session)) }
             return url
         }
         if isAlive(AgentPaths.headlessSocket("default")) { return AgentPaths.headlessSocket("default") }
@@ -27,6 +32,20 @@ public enum AgentLauncher {
         session == "viewer"
             ? "Glass Act Viewer isn't sharing its session — connect in the Viewer and turn on Settings › Agents › Allow Agents to Use This Session"
             : "no headless session “\(session)” — start it with `glassact connect <host>\(session == "default" ? "" : " --name \(session)")`"
+    }
+
+    /// The Viewer session a `--session viewer:<n>` names.
+    public static func viewerSession(in session: String?) -> Int? {
+        guard let session, session.hasPrefix("viewer:") else { return nil }
+        return Int(session.dropFirst("viewer:".count)).flatMap { $0 > 0 ? $0 : nil }
+    }
+
+    /// A client for `session`: one naming a Viewer session sends it with
+    /// every command (`viewer_session`).
+    public static func client(for session: String?, timeout: Double = 120) throws -> AgentSocketClient {
+        let client = try AgentSocketClient(path: try socket(for: session), timeout: timeout)
+        if let n = viewerSession(in: session) { client.defaultArgs[AgentDriver.viewerSessionKey] = n }
+        return client
     }
 
     public static func isAlive(_ url: URL) -> Bool {

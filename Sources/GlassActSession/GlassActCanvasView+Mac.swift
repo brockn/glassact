@@ -593,10 +593,15 @@ open class GlassActCanvasView: NSView {
                           x: cx, y: cy, a: Int(dx), b: Int(dy))
     }
 
+    /// Key equivalents the app keeps for itself (the Viewer's session
+    /// switching, `SessionShortcuts`): they go to the menu bar, not the host.
+    public var isLocalShortcut: ((NSEvent) -> Bool)?
+
     /// Key equivalents (⌘C, ⌘Q…) belong to the remote Mac while this view
     /// has focus: claim them before the menu bar does and forward as keys.
     open override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        guard isInputEnabled, event.type == .keyDown, window?.firstResponder === self else {
+        guard isInputEnabled, event.type == .keyDown, window?.firstResponder === self,
+              isLocalShortcut?(event) != true else {
             return super.performKeyEquivalent(with: event)
         }
         keyDown(with: event)

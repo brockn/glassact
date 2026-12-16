@@ -28,7 +28,17 @@ final class SessionWindowController: NSObject, NSWindowDelegate {
     /// Who to dial and how, frozen at Connect (`ConnectModel.DialTarget`).
     private(set) var target: ConnectModel.DialTarget
     private(set) var controller: ViewerController?
+    /// The session window while it shows a live picture.
     private(set) var canvasWindow: NSWindow?
+    /// The session window held open while the session reconnects: its last
+    /// picture, frozen under a "Reconnecting…" banner. The next connection
+    /// presents into it, so it keeps its place, size and full screen.
+    private(set) var pausedWindow: NSWindow?
+    /// The session's window, live or held open while it reconnects.
+    var anyWindow: NSWindow? { canvasWindow ?? pausedWindow }
+    var hasWindow: Bool { anyWindow != nil }
+    /// Another open session has the same name: the title adds the address.
+    private var titleNeedsAddress = false
     /// What the session window is called: the nearby Mac's name, else the address.
     private(set) var sessionName: String
     /// Ended for good (disconnected, gave up, cancelled): the app drops it.
@@ -151,19 +161,55 @@ final class SessionWindowController: NSObject, NSWindowDelegate {
     /// Whether this session has the focus (system audio, clipboard, shortcuts).
     var isFocused: Bool { app.focusedSession === self }
 
+    /// This session's sound is heard: it's in front, or every session's is
+    /// (Settings › Play sound from every session).
+    var playsAudio: Bool { isFocused || ViewerSettings.shared.hearAllSessions }
+    private var audioMuted = false
+
     /// The focus moved to or from this session.
     func focusChanged() {
-        controller?.setAudioMuted(!isFocused)
+        audioPolicyChanged()
         if !isFocused { controller?.releaseHeldInput() }
     }
 
+    /// Mute (or unmute) this session's sound. A muted session also asks its
+    /// host for the Low bitrate — the existing AUDIO_CONFIG, no new wire —
+    /// so a session in the background doesn't spend bandwidth on sound
+    /// nobody hears; coming forward asks for its own bitrate again.
+    func audioPolicyChanged() {
+        let muted = !playsAudio
+        guard let controller, muted != audioMuted else { return }
+        audioMuted = muted
+        controller.setAudioMuted(muted)
+        applyLiveAudioConfig()
+    }
+
     func bringToFront() {
-        if let canvasWindow {
-            canvasWindow.makeKeyAndOrderFront(nil)
+        if let window = anyWindow {
+            window.makeKeyAndOrderFront(nil)
         } else if isConnectOwner {
             app.showConnectWindow()
         }
         NSApp.activate()
+    }
+
+    /// This session as the multi-session rules see it.
+    var policyEntry: MultiSession.Entry {
+        MultiSession.Entry(id: id, name: sessionName, host: target.host, port: target.port,
+                           hostKey: activeHostFingerprint, savedHostID: target.activeHostID,
+                           hasWindow: hasWindow, agentActive: agentActive)
+    }
+
+    /// The window's name: the host's, with its address when another open
+    /// session has the same name.
+    private var windowTitleName: String {
+        MultiSession.title(name: sessionName, host: target.host, port: target.port, disambiguate: titleNeedsAddress)
+    }
+
+    func setTitleNeedsAddress(_ needed: Bool) {
+        guard needed != titleNeedsAddress else { return }
+        titleNeedsAddress = needed
+        if let window = anyWindow, !singleWindowMode { window.title = windowTitleName }
     }
 
     // MARK: - Dialing
@@ -184,14 +230,18 @@ final class SessionWindowController: NSObject, NSWindowDelegate {
         if phase == .idle { phase = .connecting }
         note(trustingOnFirstUse ? "connecting to a new host (trust on first use)…" : "connecting…")
         let sessionSettings = target.activeSettings
-        let screen = NSScreen.main ?? app.connectWindow?.screen ?? NSScreen.screens.first
+        // A redial into a held window asks for that window's screen and size.
+        let screen = pausedWindow?.screen ?? NSScreen.main ?? app.connectWindow?.screen ?? NSScreen.screens.first
         let colorPref = ColorPreference(rawValue: sessionSettings.colorPreference) ?? .automatic
         let displaySupportsP3 = screen?.canRepresent(.p3) ?? false
         let displaySupportsEDR = (screen?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1.0) > 1.0
         let requestedColorCaps = colorPref.requestedCaps(displaySupportsP3: displaySupportsP3,
                                                          displaySupportsEDR: displaySupportsEDR)
         let audioLayout = AudioChannelLayout(rawValue: sessionSettings.audioChannelLayout) ?? .stereo
-        let audioBitrate = AudioBitratePreset(rawValue: sessionSettings.audioBitratePreset) ?? .balanced
+        // A session in the background starts at the Low bitrate (it plays silence).
+        let audioBitrate = playsAudio
+            ? AudioBitratePreset(rawValue: sessionSettings.audioBitratePreset) ?? .balanced
+            : .low
         let audioFrameDuration = AudioFrameDuration(rawValue: sessionSettings.audioFrameDuration) ?? .ms10
         let controller = ViewerController(host: host, port: port, fingerprint: fingerprint,
                                           identity: app.viewerIdentity, cursorMetadata: app.cursorMetadata,
@@ -205,9 +255,10 @@ final class SessionWindowController: NSObject, NSWindowDelegate {
                                           requestedColorCaps: requestedColorCaps)
         controller.logTag = String(id)
         // One clipboard, several hosts: only the focused session syncs it.
-        controller.pasteboard = FocusGatedPasteboard(MacPasteboard()) { [weak self] in
-            MainActor.assumeIsolated { self?.isFocused ?? false }
-        }
+        controller.pasteboard = FocusGatedPasteboard(
+            MacPasteboard(), session: id, ledger: app.clipboardLedger,
+            isFocused: { [weak self] in MainActor.assumeIsolated { self?.isFocused ?? false } },
+            shareBetweenHosts: { MainActor.assumeIsolated { ViewerSettings.shared.shareClipboardBetweenHosts } })
         let tag = id
         controller.onStatus = { text in
             print("glassact-viewer[\(tag)]: \(text)")
@@ -264,7 +315,8 @@ final class SessionWindowController: NSObject, NSWindowDelegate {
         controller.singleWindow = singleWindowFlow.userChoseSingleWindow
         controller.setQualityPrefs(floor: sessionSettings.qualityFloor,
                                    motionPreference: sessionSettings.motionPreference)
-        controller.setAudioMuted(!isFocused)
+        controller.setAudioMuted(!playsAudio)
+        audioMuted = !playsAudio
         self.controller = controller
         app.updateAgentSharing() // a new dial gets a new driver; agents keep their socket
         if app.noPause {
@@ -292,7 +344,12 @@ final class SessionWindowController: NSObject, NSWindowDelegate {
                 // shows 1:1: scaled to the full screen, it overflowed the
                 // visible area (menu bar, Dock) and opened a pan viewport instead.
                 let screenMax = Self.largestWindowContentSize(on: screen)
-                if let windowMode = SessionWindowMode(geometryMode: UInt8(mode)),
+                if let held = pausedWindow {
+                    pts = held.styleMask.contains(.fullScreen)
+                        ? screen.frame.size
+                        : held.contentView?.bounds.size ?? held.contentLayoutRect.size
+                    handshakeUsedRememberedSize = true
+                } else if let windowMode = SessionWindowMode(geometryMode: UInt8(mode)),
                    let remembered = app.windowSizes.size(fingerprint: activeHostFingerprint,
                                                          addressKey: activeAddressKey,
                                                          mode: windowMode) {
@@ -380,6 +437,9 @@ final class SessionWindowController: NSObject, NSWindowDelegate {
             self.picturePollInFlight = false
             guard ready, self.controller === controller, self.picturePoll != nil,
                   let grid = controller.configuredGrid() else { return }
+            // Presenting into a window mid full-screen animation crashes
+            // AppKit: a held window's picture waits for the transition to end.
+            if self.pausedWindow != nil, self.inFullScreenTransition { return }
             self.stopPicturePoll()
             self.openCanvasWindow(grid: grid, sharedWindow: sharedWindow)
             if sharedWindow { self.maybeRequestHostFit(grid: grid) }
@@ -406,8 +466,7 @@ final class SessionWindowController: NSObject, NSWindowDelegate {
     /// reconnect to.
     private func handleHostEndedSession(_ reason: String) {
         log("ended_by_host", "reason=\"\(reason)\"")
-        endSession()
-        model.notice = .init(kind: .info, text: "“\(sessionName)” ended the session: \(reason).")
+        endSession(reporting: .init(kind: .info, text: "“\(sessionName)” ended the session: \(reason)."))
     }
 
     /// The host runs a different build (another wire version): the two
@@ -427,12 +486,15 @@ final class SessionWindowController: NSObject, NSWindowDelegate {
         alert.informativeText = "This Host and Viewer are too far apart in version to work together. "
             + (hostNewer ? "The Host is newer: update this Viewer."
                          : "This Viewer is newer: update Glass Act Host on “\(sessionName)” (its menu › Check for Updates…).")
-        if hostNewer && app.updater.isEnabled {
+        let offerUpdate = hostNewer && app.updater.isEnabled
+        if offerUpdate {
             alert.addButton(withTitle: "Check for Updates…")
             alert.addButton(withTitle: "Not Now")
-            if alert.runModal() == .alertFirstButtonReturn { app.updater.checkForUpdates(nil) }
-        } else {
-            alert.runModal()
+        }
+        // A sheet, not runModal: a modal loop would stall every other
+        // session's main-run-loop timers until it's answered.
+        app.presentAlert(alert) { [app] response in
+            if offerUpdate, response == .alertFirstButtonReturn { app.updater.checkForUpdates(nil) }
         }
     }
 
@@ -464,13 +526,16 @@ final class SessionWindowController: NSObject, NSWindowDelegate {
             let forget = alert.addButton(withTitle: "Forget Saved Key")
             forget.hasDestructiveAction = true
         }
-        guard alert.runModal() == .alertSecondButtonReturn else { return }
-        try? app.knownHosts.forget(host: dialHost, port: dialPort)
-        HostUnlockCredentials.deletePassword(forFingerprint: expected)
-        app.forgetRememberedWindowSizes(addressKey: target.addressKey, fingerprint: expected)
-        model.notice = .init(kind: .info,
-                             text: "Forgot the saved key. Connect again to trust the host’s new key — "
-                                + "then check the code it shows matches.")
+        let addressKey = target.addressKey
+        app.presentAlert(alert) { [app] response in
+            guard response == .alertSecondButtonReturn else { return }
+            try? app.knownHosts.forget(host: dialHost, port: dialPort)
+            HostUnlockCredentials.deletePassword(forFingerprint: expected)
+            app.forgetRememberedWindowSizes(addressKey: addressKey, fingerprint: expected)
+            app.model.notice = .init(kind: .info,
+                                     text: "Forgot the saved key. Connect again to trust the host’s new key — "
+                                        + "then check the code it shows matches.")
+        }
     }
 
     /// The user cancelled from the connect window (connecting, waiting for
@@ -487,6 +552,15 @@ final class SessionWindowController: NSObject, NSWindowDelegate {
         let name = sessionName
         endSession()
         model.notice = .init(kind: .info, text: "Disconnected from “\(name)”.")
+    }
+
+    /// End the session for a reason the person should see: the connect
+    /// window comes forward with it, even while other sessions are open
+    /// (without taking the keyboard from one of them).
+    private func endSession(reporting notice: ConnectModel.Notice) {
+        endSession()
+        model.notice = notice
+        app.surfaceConnectWindow()
     }
 
     /// Drop the session, whatever stage it reached. The app forgets it.
@@ -703,9 +777,14 @@ final class SessionWindowController: NSObject, NSWindowDelegate {
         stopPicturePoll()
         windowPicker?.close()
         windowPicker = nil
+        // A full-display session keeps its window through the reconnect; a
+        // shared window's session reopens once the window is picked again.
+        // (A redial that fails again leaves a held window held.)
+        let keepWindow = (wasInSession && !singleWindowMode && !singleWindowFlow.userChoseSingleWindow)
+            || pausedWindow != nil
         singleWindowFlow.connectionLost()
         canvasNotice = nil
-        teardownCanvasWindow()
+        if keepWindow { pauseCanvasWindow() } else { teardownCanvasWindow() }
         failed.stop()
         controller = nil
         // A first dial that never reached a session may be the host refusing
@@ -729,10 +808,9 @@ final class SessionWindowController: NSObject, NSWindowDelegate {
             approvalWaitStarted = started
             if Date().timeIntervalSince(started) > Self.approvalWaitLimit {
                 log("gave_up", "reason=approval_timeout")
-                endSession()
-                model.notice = .init(kind: .problem,
-                                     text: "“\(sessionName)” didn’t approve this viewer. Connect again, "
-                                        + "then click Allow on the host.")
+                endSession(reporting: .init(kind: .problem,
+                                            text: "“\(sessionName)” didn’t approve this viewer. Connect again, "
+                                               + "then click Allow on the host."))
                 return
             }
             reconnect.reset()
@@ -740,15 +818,13 @@ final class SessionWindowController: NSObject, NSWindowDelegate {
         }
         guard let attempt = reconnect.nextAttempt() else {
             log("gave_up", "attempts=\(ReconnectPolicy.maxAttempts)")
-            endSession()
-            model.notice = .init(kind: .problem,
-                                 text: model.nearby.isBlocked
-                                    ? "Couldn’t reach “\(sessionName)”. Glass Act Viewer isn’t allowed on the local "
-                                        + "network — turn on Local Network for it in Privacy & Security."
-                                    : "Couldn’t reach “\(sessionName)”. Check that Glass Act Host is running "
-                                        + "there and that both Macs are on the same network.",
-                                 detail: reason.isEmpty ? nil : reason)
-            app.showConnectWindow()
+            endSession(reporting: .init(kind: .problem,
+                                        text: model.nearby.isBlocked
+                                           ? "Couldn’t reach “\(sessionName)”. Glass Act Viewer isn’t allowed on the local "
+                                               + "network — turn on Local Network for it in Privacy & Security."
+                                           : "Couldn’t reach “\(sessionName)”. Check that Glass Act Host is running "
+                                               + "there and that both Macs are on the same network.",
+                                        detail: reason.isEmpty ? nil : reason))
             return
         }
         note("reconnecting (attempt \(attempt)/\(ReconnectPolicy.maxAttempts))…")
@@ -761,9 +837,14 @@ final class SessionWindowController: NSObject, NSWindowDelegate {
             model.connectHint = "If this is your first time connecting, “\(sessionName)” may be asking "
                 + "its user to allow this viewer."
         }
-        // The connect window shows the redial, unless another dial has it:
-        // then this one redials quietly (its window is already gone).
-        showConnectWindowIfOwner()
+        if pausedWindow != nil {
+            // Its own window says so; the connect window stays free for other hosts.
+            showReconnectingNotice(attempt: attempt)
+        } else {
+            // The connect window shows the redial, unless another dial has
+            // it: then this one redials quietly.
+            showConnectWindowIfOwner()
+        }
         let redial = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated { self?.dial() }
         }
@@ -904,10 +985,9 @@ final class SessionWindowController: NSObject, NSWindowDelegate {
     }
 
     private func hostIsClosed() {
-        endSession()
-        model.notice = .init(kind: .problem,
-                             text: "“\(sessionName)” isn’t accepting new viewers. On that Mac, choose who can "
-                                + "connect in Glass Act Host › Options › New Viewers.")
+        endSession(reporting: .init(kind: .problem,
+                                    text: "“\(sessionName)” isn’t accepting new viewers. On that Mac, choose who can "
+                                       + "connect in Glass Act Host › Options › New Viewers."))
     }
 
     /// Drop the presentation window and everything scoped to it (otherwise
@@ -930,13 +1010,57 @@ final class SessionWindowController: NSObject, NSWindowDelegate {
             self.occlusionObserver = nil
         }
         dismissUnlockSheet()
-        (canvasWindow?.contentView as? CanvasView)?.stopPresenting()
-        canvasWindow?.delegate = nil
-        canvasWindow?.orderOut(nil)
-        let hadWindow = canvasWindow != nil
+        let hadWindow = hasWindow
+        for window in [canvasWindow, pausedWindow].compactMap({ $0 }) {
+            (window.contentView as? CanvasView)?.stopPresenting()
+            window.delegate = nil
+            window.orderOut(nil)
+        }
         canvasWindow = nil
+        pausedWindow = nil
         displaysMenu.attach(to: nil)
         if hadWindow { app.updateSystemShortcutCapture() }
+    }
+
+    /// The connection dropped mid-session: hold the window open on its last
+    /// picture while redialing, instead of closing it (and reopening it
+    /// somewhere else). The next connection presents into it.
+    private func pauseCanvasWindow() {
+        guard let window = canvasWindow else { return } // already held
+        virtualResizeWork?.cancel()
+        virtualResizeWork = nil
+        scaleRefitWork?.cancel()
+        scaleRefitWork = nil
+        fullScreenReshaped = false // the next connection asks for the session's own shape
+        titleTimer?.invalidate()
+        titleTimer = nil
+        if let occlusionObserver {
+            NotificationCenter.default.removeObserver(occlusionObserver)
+            self.occlusionObserver = nil
+        }
+        dismissUnlockSheet()
+        if let canvas = window.contentView as? CanvasView {
+            canvas.stopPresenting()
+            canvas.isInputEnabled = false
+        }
+        canvasWindow = nil
+        pausedWindow = window
+        displaysMenu.attach(to: nil)
+        log("window_held", "reason=reconnect")
+        showReconnectingNotice(attempt: nil)
+        app.updateSystemShortcutCapture()
+    }
+
+    private func showReconnectingNotice(attempt: Int?) {
+        guard let window = pausedWindow else { return }
+        let notice = CanvasNotice(
+            text: "Reconnecting to “\(sessionName)”…",
+            detail: attempt.map { "Attempt \($0) of \(ReconnectPolicy.maxAttempts)" },
+            placement: .center,
+            actions: [CanvasNoticeAction(title: "Disconnect", symbolName: nil, isPrimary: false,
+                                         handler: { [weak self] in self?.disconnect() })])
+        (window.contentView as? CanvasView)?.showNotice(notice)
+        window.subtitle = "Reconnecting…"
     }
 
     // MARK: - Agents (Settings › Agents)
@@ -1008,7 +1132,7 @@ final class SessionWindowController: NSObject, NSWindowDelegate {
 
     func applyLiveAudioConfig() {
         guard let controller else { return }
-        let preset = audioBitratePreset
+        let preset = audioMuted ? .low : audioBitratePreset
         let layout = currentAudioLayout
         let bps: UInt32 = preset == .balanced ? 0 : preset.bitrateBPS(for: layout)
         controller.sendAudioConfig(AudioConfig(bitrateBPS: bps, frameDuration: audioFrameDuration, fecMode: .automatic))
@@ -1351,11 +1475,26 @@ final class SessionWindowController: NSObject, NSWindowDelegate {
 
     private func openCanvasWindow(grid: TileGrid, sharedWindow: Bool = false) {
         guard let controller else { return }
-        teardownCanvasWindow() // never stack a second window's timers/observers
+        // A temporary full-display Lock Screen while waiting to pick a window.
+        let temporaryLockDisplay = !sharedWindow && singleWindowFlow.userChoseSingleWindow
+        // A window held open through a reconnect takes the new picture, in
+        // place: same spot, same size, still full screen if it was.
+        let held: NSWindow? = (!sharedWindow && !temporaryLockDisplay) ? pausedWindow : nil
+        // The Mac turned out to be one already open under another address
+        // (its key matched once the handshake showed it): keep the session
+        // that was there first.
+        if held == nil, canvasWindow == nil, let other = app.openDuplicate(of: self) {
+            log("duplicate_session", "of=\(other.id)")
+            endSession(reporting: .init(kind: .info,
+                                        text: "“\(other.sessionName)” is already open in another window."))
+            other.bringToFront()
+            return
+        }
+        if held == nil { teardownCanvasWindow() } // never stack a second window's timers/observers
         reconnect.sessionEstablished() // a configured session resets the retry budget
         note("HELLO applied — canvas \(grid.width)×\(grid.height), presenting"
-             + (sharedWindow ? " (single window)" : ""))
-        let screen = NSScreen.main ?? app.connectWindow?.screen ?? NSScreen.screens.first
+             + (sharedWindow ? " (single window)" : "") + (held != nil ? " (same window)" : ""))
+        let screen = held?.screen ?? NSScreen.main ?? app.connectWindow?.screen ?? NSScreen.screens.first
         let scale = screen?.backingScaleFactor ?? 2
         let natural = NSSize(width: CGFloat(grid.width) / scale, height: CGFloat(grid.height) / scale)
         // Native mode and the canvas doesn't fit this screen at 1:1 → pan
@@ -1369,9 +1508,8 @@ final class SessionWindowController: NSObject, NSWindowDelegate {
         // (pan is for a full display that exceeds the screen at 1:1). We also
         // ask the host to shrink the real window to fit (see maybeRequestHostFit),
         // so the fit-scale is transient and it settles crisp at native pixels.
-        // A temporary full-display Lock Screen while waiting to pick a window
-        // also fit-scales cleanly (no pan viewport, no virtual-display resize).
-        let temporaryLockDisplay = !sharedWindow && singleWindowFlow.userChoseSingleWindow
+        // The temporary Lock Screen also fit-scales cleanly (no pan viewport,
+        // no virtual-display resize).
         var panMode = !temporaryLockDisplay && target.resolution == .native
             && (natural.width > visible.width || natural.height > visible.height)
         // Virtual Display: the canvas IS the window's size (1:1), never a
@@ -1385,35 +1523,74 @@ final class SessionWindowController: NSObject, NSWindowDelegate {
         let sessionMode: SessionWindowMode? = (!sharedWindow && !temporaryLockDisplay)
             ? SessionWindowMode(geometryMode: UInt8(target.resolution.rawValue + 1))
             : nil
-        let remembered: CGSize? = sessionMode.flatMap { mode in
-            let saved = app.windowSizes.size(fingerprint: activeHostFingerprint,
-                                             addressKey: activeAddressKey,
-                                             mode: mode)
-            if saved != nil {
-                app.windowSizes.promote(fingerprint: activeHostFingerprint, addressKey: activeAddressKey, mode: mode)
+        let window: NSWindow
+        let size: NSSize
+        var remembered: CGSize?
+        if let held {
+            window = held
+            pausedWindow = nil
+            size = held.contentView?.bounds.size ?? held.contentLayoutRect.size
+            log("presenting",
+                "canvas=\(grid.width)x\(grid.height) single_window=0"
+                    + " window=\(Int(size.width))x\(Int(size.height)) reused=1")
+        } else {
+            remembered = sessionMode.flatMap { mode in
+                let saved = app.windowSizes.size(fingerprint: activeHostFingerprint,
+                                                 addressKey: activeAddressKey,
+                                                 mode: mode)
+                if saved != nil {
+                    app.windowSizes.promote(fingerprint: activeHostFingerprint, addressKey: activeAddressKey, mode: mode)
+                }
+                return saved
             }
-            return saved
-        }
-        let size = SessionWindowSizing.initialContentSize(
-            natural: natural,
-            visibleFrameSize: screen?.visibleFrame.size,
-            screenMax: screenMax,
-            mode: sessionMode,
-            virtualMode: virtualMode,
-            panMode: panMode,
-            remembered: remembered,
-            handshakeAppliedRemembered: handshakeUsedRememberedSize
-        )
-        log("presenting",
-            "canvas=\(grid.width)x\(grid.height) single_window=\(sharedWindow ? 1 : 0)"
-                + " window=\(Int(size.width))x\(Int(size.height)) remembered=\(remembered != nil ? 1 : 0)")
-        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+            size = SessionWindowSizing.initialContentSize(
+                natural: natural,
+                visibleFrameSize: screen?.visibleFrame.size,
+                screenMax: screenMax,
+                mode: sessionMode,
+                virtualMode: virtualMode,
+                panMode: panMode,
+                remembered: remembered,
+                handshakeAppliedRemembered: handshakeUsedRememberedSize
+            )
+            log("presenting",
+                "canvas=\(grid.width)x\(grid.height) single_window=\(sharedWindow ? 1 : 0)"
+                    + " window=\(Int(size.width))x\(Int(size.height)) remembered=\(remembered != nil ? 1 : 0)")
+            window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable],
                               backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false // ARC owns it; avoid AppKit double-release on close
-        // One window per session, never merged into tabs: a tab switch
-        // animates the window over the live present layer (see windowShouldZoom).
-        window.tabbingMode = .disallowed
+            window.isReleasedWhenClosed = false // ARC owns it; avoid AppKit double-release on close
+            // One window per session, never merged into tabs: a tab switch
+            // animates the window over the live present layer (see windowShouldZoom).
+            window.tabbingMode = .disallowed
+            if !sharedWindow {
+                // Full screen takes over the whole screen (aspect-fit on black;
+                // edge to edge with Virtual Display). Pushing the pointer to the
+                // very top reveals the menu bar and window controls as usual.
+                window.collectionBehavior.insert(.fullScreenPrimary)
+            }
+            window.delegate = self
+            if sharedWindow {
+                // Free resize: dragging the frame fit-scales locally, and the
+                // committed size drives a host window resize (windowDidEndLiveResize
+                // → WINDOW_CONTROL resize) so the host re-captures at native pixels.
+                // No aspect/max lock — the host is authoritative over the real size.
+                window.contentMinSize = NSSize(width: 160, height: 120)
+            } else if virtualMode {
+                // Free resize: the committed size becomes the host display's.
+                window.contentMinSize = NSSize(width: 320, height: 200)
+            } else if panMode {
+                window.contentMaxSize = NSSize(width: natural.width, height: natural.height)
+            } else {
+                // Locked to the picture's shape, any size: a window bigger than
+                // the picture upscales it (Scale Down then re-fits the host's
+                // picture to the window, `scheduleScaleRefit`).
+                window.contentAspectRatio = natural
+            }
+            window.center()
+            // A second session window shouldn't land exactly on the first.
+            app.cascade(window)
+        }
         if sharedWindow {
             // Present the remote window as a native-feeling local window: its
             // own title, and the traffic-light buttons drive the host window
@@ -1423,61 +1600,51 @@ final class SessionWindowController: NSObject, NSWindowDelegate {
             // animation over the live present layer crashes AppKit's animation
             // machinery. The host fullscreens; our window fit-scales the result.
             window.title = selectedWindowTitle.isEmpty ? "Shared Window" : selectedWindowTitle
-            window.subtitle = sessionName
+            window.subtitle = windowTitleName
         } else {
-            window.title = sessionName
+            window.title = windowTitleName
             window.subtitle = Self.sizeSubtitle(grid, panMode: panMode)
-            // Full screen takes over the whole screen (aspect-fit on black;
-            // edge to edge with Virtual Display). Pushing the pointer to the
-            // very top reveals the menu bar and window controls as usual.
-            window.collectionBehavior.insert(.fullScreenPrimary)
         }
-        window.delegate = self
-        if sharedWindow {
-            // Free resize: dragging the frame fit-scales locally, and the
-            // committed size drives a host window resize (windowDidEndLiveResize
-            // → WINDOW_CONTROL resize) so the host re-captures at native pixels.
-            // No aspect/max lock — the host is authoritative over the real size.
-            window.contentMinSize = NSSize(width: 160, height: 120)
-        } else if virtualMode {
-            // Free resize: the committed size becomes the host display's.
-            window.contentMinSize = NSSize(width: 320, height: 200)
-        } else if panMode {
-            window.contentMaxSize = NSSize(width: natural.width, height: natural.height)
-        } else {
-            // Locked to the picture's shape, any size: a window bigger than
-            // the picture upscales it (Scale Down then re-fits the host's
-            // picture to the window, `scheduleScaleRefit`).
-            window.contentAspectRatio = natural
-        }
-        window.center()
-        // A second session window shouldn't land exactly on the first.
-        app.cascade(window)
         let colorMode = controller.configuredColorMode()
         let canvas = CanvasView(controller: controller, grid: grid, colorMode: colorMode, panMode: panMode)
         canvas.frame = NSRect(origin: .zero, size: size)
         canvas.autoresizingMask = [.width, .height]
         canvas.onFirstResponderChanged = { [weak self] in self?.app.updateSystemShortcutCapture() }
+        canvas.isLocalShortcut = { event in
+            SessionShortcuts.isLocal(characters: event.charactersIgnoringModifiers,
+                                     modifierFlags: event.modifierFlags.rawValue)
+        }
         if !sharedWindow && !temporaryLockDisplay {
             canvas.onSizeSettled = { [weak self] settledSize in
                 self?.handleCanvasSizeSettled(settledSize)
             }
         }
         activeWindowMode = sessionMode
-        windowSizeEditedByUser = false
+        if held == nil { windowSizeEditedByUser = false }
         openedCanvasSize = size
         isProgrammaticResize = true
-        window.contentView = canvas
+        window.contentView = canvas // a held window's frozen canvas (and its old controller) goes
         canvas.showNotice(canvasNotice)
         canvasWindow = window
-        window.makeKeyAndOrderFront(nil) // → windowDidBecomeKey: the focus moves here
+        if held == nil { presentNewWindow(window) }
         window.makeFirstResponder(canvas) // keyboard/mouse capture
         window.acceptsMouseMovedEvents = true
         canvas.startPresenting()
         app.updateSystemShortcutCapture()
         openedCanvasSize = canvas.bounds.size
         isProgrammaticResize = false
-        if !handshakeUsedRememberedSize, remembered != nil {
+        if held != nil {
+            // The host may come back another shape (a display changed meanwhile);
+            // the window follows it as it would mid-session, and a full-screen
+            // window takes the screen's shape again.
+            refitWindow(to: grid)
+            if virtualMode {
+                scheduleVirtualDisplayResize()
+            } else if !panMode && target.resolution == .scaleToFit {
+                scheduleScaleRefit()
+            }
+            if window.styleMask.contains(.fullScreen) { reshapeHostForFullScreen(window) }
+        } else if !handshakeUsedRememberedSize, remembered != nil {
             if virtualMode {
                 let wanted = (Int(size.width.rounded()), Int(size.height.rounded()))
                 if lastVirtualRequest.map({ $0 != wanted }) ?? true {
@@ -1501,7 +1668,7 @@ final class SessionWindowController: NSObject, NSWindowDelegate {
                                         hostSupportsSurround71: controller.hostSupportsSurround71())
         if let saved {
             sessionName = saved.name
-            if !sharedWindow { window.title = saved.name }
+            if !sharedWindow { window.title = windowTitleName }
         }
         displaysMenu.setHostScreenLocked(unlockModel.state.isHostScreenLocked)
         updateCanvasNotice()
@@ -1517,6 +1684,7 @@ final class SessionWindowController: NSObject, NSWindowDelegate {
                     visible: window.occlusionState.contains(.visible))
             }
         }
+        controller.windowVisibilityChanged(visible: window.occlusionState.contains(.visible))
         if hideConnectWindow { app.connectWindow?.orderOut(nil) }
         app.sessionDidOpenWindow(self)
         // Live subtitle: bandwidth (+ codec) for every session; g2g appended
@@ -1525,6 +1693,19 @@ final class SessionWindowController: NSObject, NSWindowDelegate {
         shownGrid = grid
         titleTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.refreshSubtitle(grid: self?.shownGrid ?? grid, sharedWindow: sharedWindow) }
+        }
+    }
+
+    /// A new session window comes forward and takes the keyboard, unless
+    /// the person is working in another session's window: then it opens
+    /// just behind that one, and the keyboard stays where it is.
+    private func presentNewWindow(_ window: NSWindow) {
+        let key = NSApp.keyWindow.map { $0.sheetParent ?? $0 }
+        if let key, app.sessions.contains(where: { $0 !== self && $0.anyWindow === key }) {
+            window.order(.below, relativeTo: key.windowNumber)
+            note("opened behind the session window in use")
+        } else {
+            window.makeKeyAndOrderFront(nil) // → windowDidBecomeKey: the focus moves here
         }
     }
 
@@ -1541,7 +1722,7 @@ final class SessionWindowController: NSObject, NSWindowDelegate {
 
     private func refreshSubtitle(grid: TileGrid, sharedWindow: Bool) {
         guard let window = canvasWindow else { return }
-        let base = (agentActive ? "Agent active · " : "") + (sharedWindow ? sessionName : Self.sizeText(grid, hostDisplay: controller?.hostDisplaySize))
+        let base = (agentActive ? "Agent active · " : "") + (sharedWindow ? windowTitleName : Self.sizeText(grid, hostDisplay: controller?.hostDisplaySize))
         let g2g = sharedWindow ? nil : controller?.glassToGlassMedianMS().map { String(format: "%.0f ms latency", $0) }
         controller?.bandwidthSummary { [weak window] bw in
             window?.subtitle = ([base] + [bw, g2g].compactMap { $0 }).joined(separator: " · ")
@@ -1577,7 +1758,7 @@ final class SessionWindowController: NSObject, NSWindowDelegate {
     func window(_ window: NSWindow,
                 willUseFullScreenPresentationOptions proposedOptions: NSApplication.PresentationOptions = [])
         -> NSApplication.PresentationOptions {
-        guard window == canvasWindow else { return proposedOptions }
+        guard window === anyWindow else { return proposedOptions }
         var options = proposedOptions
         // Hot corners stay live in full screen before macOS 27, which has no option for them.
         if #available(macOS 27, *) { options.formUnion(.disableScreenCornerInteractions) }
@@ -1589,7 +1770,7 @@ final class SessionWindowController: NSObject, NSWindowDelegate {
     /// Zoom (the green button's option-click, a title-bar double-click)
     /// fills the screen, which can ignore the aspect lock: keep it.
     func windowWillUseStandardFrame(_ window: NSWindow, defaultFrame newFrame: NSRect) -> NSRect {
-        guard window == canvasWindow, window.contentAspectRatio.width > 0,
+        guard window === anyWindow, window.contentAspectRatio.width > 0,
               !virtualMode, !canvasPanMode, !singleWindowMode else { return newFrame }
         let room = window.contentRect(forFrameRect: newFrame).size
         let content = Self.aspectFitSize(window.contentAspectRatio, within: NSSize(
@@ -1600,7 +1781,7 @@ final class SessionWindowController: NSObject, NSWindowDelegate {
     }
 
     func windowWillEnterFullScreen(_ notification: Notification) {
-        guard let window = notification.object as? NSWindow, window == canvasWindow else { return }
+        guard let window = notification.object as? NSWindow, window === anyWindow else { return }
         inFullScreenTransition = true
         (window.contentView as? CanvasView)?.stopPresenting()
         windowedLimits = (window.contentMaxSize, window.contentAspectRatio)
@@ -1609,8 +1790,10 @@ final class SessionWindowController: NSObject, NSWindowDelegate {
     }
 
     func windowDidEnterFullScreen(_ notification: Notification) {
-        guard let window = notification.object as? NSWindow, window == canvasWindow else { return }
+        guard let window = notification.object as? NSWindow, window === anyWindow else { return }
         inFullScreenTransition = false
+        // Held through a reconnect: the next connection asks for this shape.
+        guard window === canvasWindow else { return }
         (window.contentView as? CanvasView)?.startPresenting()
         log("full_screen", "on=1 size=\(Int(window.frame.width))x\(Int(window.frame.height))")
         scheduleVirtualDisplayResize()
@@ -1652,19 +1835,20 @@ final class SessionWindowController: NSObject, NSWindowDelegate {
     }
 
     func windowWillExitFullScreen(_ notification: Notification) {
-        guard let window = notification.object as? NSWindow, window == canvasWindow else { return }
+        guard let window = notification.object as? NSWindow, window === anyWindow else { return }
         inFullScreenTransition = true
         (window.contentView as? CanvasView)?.stopPresenting()
     }
 
     func windowDidExitFullScreen(_ notification: Notification) {
-        guard let window = notification.object as? NSWindow, window == canvasWindow else { return }
+        guard let window = notification.object as? NSWindow, window === anyWindow else { return }
         if let limits = windowedLimits {
             window.contentMaxSize = limits.max
             if limits.aspect.width > 0 { window.contentAspectRatio = limits.aspect }
             windowedLimits = nil
         }
         inFullScreenTransition = false
+        guard window === canvasWindow else { return } // held through a reconnect
         (window.contentView as? CanvasView)?.startPresenting()
         log("full_screen", "on=0")
         scheduleVirtualDisplayResize()
@@ -1676,9 +1860,9 @@ final class SessionWindowController: NSObject, NSWindowDelegate {
     }
 
     func windowDidFailToEnterFullScreen(_ window: NSWindow) {
-        guard window == canvasWindow else { return }
+        guard window === anyWindow else { return }
         inFullScreenTransition = false
-        (window.contentView as? CanvasView)?.startPresenting()
+        if window === canvasWindow { (window.contentView as? CanvasView)?.startPresenting() }
     }
 
     // MARK: - Virtual Display follows the window
@@ -1755,7 +1939,7 @@ final class SessionWindowController: NSObject, NSWindowDelegate {
 
     private func saveWindowSizeOnTeardown() {
         guard !app.isUninstalling,
-              let window = canvasWindow,
+              let window = anyWindow,
               windowSizeEditedByUser || window.inLiveResize,
               canSaveCanvasWindowSize(window),
               let mode = activeWindowMode,
@@ -1841,7 +2025,7 @@ final class SessionWindowController: NSObject, NSWindowDelegate {
     /// Closing the session window ends this session.
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow,
-              !app.isUninstalling, window == canvasWindow else { return }
+              !app.isUninstalling, window === anyWindow else { return }
         disconnect()
     }
 
@@ -1859,6 +2043,8 @@ final class SessionWindowController: NSObject, NSWindowDelegate {
     /// the host re-captures at native pixels and re-HELLOs, and the content
     /// snaps crisp — one round-trip per drag, not per mouse-move.
     func windowDidEndLiveResize(_ notification: Notification) {
+        // (A window held through a reconnect keeps its new size: the next
+        // connection presents at it.)
         guard let window = notification.object as? NSWindow, window == canvasWindow else { return }
         if selectedWindowID != 0 {
             let size = window.contentView?.frame.size ?? window.frame.size
@@ -1874,12 +2060,12 @@ final class SessionWindowController: NSObject, NSWindowDelegate {
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
-        guard let window = notification.object as? NSWindow, window === canvasWindow else { return }
+        guard let window = notification.object as? NSWindow, window === anyWindow else { return }
         app.sessionDidBecomeKey(self)
     }
 
     func windowDidResignKey(_ notification: Notification) {
-        guard let window = notification.object as? NSWindow, window === canvasWindow else { return }
+        guard let window = notification.object as? NSWindow, window === anyWindow else { return }
         controller?.releaseHeldInput()
         app.updateSystemShortcutCapture()
     }
@@ -1914,37 +2100,5 @@ final class SessionWindowController: NSObject, NSWindowDelegate {
             guard let jpeg else { return }
             store.saveThumbnail(jpeg, for: hostID)
         }
-    }
-}
-
-/// The Mac has one clipboard; with several sessions open, only the focused
-/// one syncs it, or each host would overwrite the others. While unfocused,
-/// the count the session sees stands still, so a copy made meanwhile is
-/// sent as soon as this session has the focus again; the host's own copies
-/// that arrive meanwhile are dropped. Main thread, like `MacPasteboard`.
-final class FocusGatedPasteboard: ViewerPasteboard {
-    private let base: any ViewerPasteboard
-    private let isFocused: () -> Bool
-    private var seenChangeCount: Int
-
-    init(_ base: any ViewerPasteboard, isFocused: @escaping () -> Bool) {
-        self.base = base
-        self.isFocused = isFocused
-        seenChangeCount = base.changeCount
-    }
-
-    var changeCount: Int {
-        if isFocused() { seenChangeCount = base.changeCount }
-        return seenChangeCount
-    }
-
-    func shareableText() -> String? {
-        isFocused() ? base.shareableText() : nil
-    }
-
-    func setText(_ text: String) {
-        guard isFocused() else { return }
-        base.setText(text)
-        seenChangeCount = base.changeCount
     }
 }
