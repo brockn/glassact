@@ -3,9 +3,10 @@ import GlassActSession
 import GlassActTransport
 import Observation
 
-/// What the connect window shows and edits. The app delegate owns the
-/// session and drives `phase`; the view only reads it and triggers connect /
-/// cancel / edit actions. Main thread.
+/// What the connect window shows and edits. The connect window follows one
+/// dial at a time (the app delegate's `connectOwner`), whose session drives
+/// `phase`; sessions already open in their own windows don't. The view only
+/// reads it and triggers connect / cancel / edit actions. Main thread.
 @MainActor @Observable
 final class ConnectModel {
     enum ShareMode: Int, CaseIterable, Identifiable {
@@ -341,40 +342,76 @@ final class ConnectModel {
         }
     }
 
-    /// A session came up: record/deduplicate the host in `SavedHostStore` and keep legacy recents updated.
-    @discardableResult
-    func noteConnected(fingerprint: String?, hostSupportsAV1: Bool? = nil,
-                       hostSupports10Bit: Bool? = nil, hostSupportsHDR: Bool? = nil,
-                       hostSupportsSurround51: Bool? = nil, hostSupportsSurround71: Bool? = nil) -> SavedHost? {
+    /// One dial's target and settings, frozen when Connect is pressed: the
+    /// form is free for the next connection while this one runs, so a
+    /// session never reads the form again.
+    struct DialTarget {
+        var host: String
+        var port: UInt16
+        /// What the user typed as the host key ("" = remembered key or trust on first use).
+        var hostKey: String
+        var chosenNearby: NearbyHost?
+        /// The saved host, once known (set by `noteConnected`).
+        var activeHostID: UUID?
+        var activeSettings: ConnectionSettings
+        var shareMode: ShareMode
+        var resolution: Resolution
+        var persistActiveSettingsOnConnect: Bool
+        var displayName: String
+
+        var addressKey: String { KnownHosts.key(host: host, port: port) }
+    }
+
+    /// The form as a dial target (nil: no address). Hands the one-shot
+    /// "persist settings" flag to the target.
+    func takeDialTarget(port: UInt16) -> DialTarget? {
         let address = trimmedHost
         guard !address.isEmpty else { return nil }
-        let dialPort = UInt16(port.trimmingCharacters(in: .whitespaces)) ?? HostEndpoint.defaultPort
+        let target = DialTarget(host: address, port: port,
+                                hostKey: hostKey.trimmingCharacters(in: .whitespaces),
+                                chosenNearby: chosenNearby, activeHostID: activeHostID,
+                                activeSettings: activeSettings, shareMode: shareMode,
+                                resolution: resolution,
+                                persistActiveSettingsOnConnect: persistActiveSettingsOnConnect,
+                                displayName: displayName)
+        persistActiveSettingsOnConnect = false
+        return target
+    }
+
+    /// A session came up: record/deduplicate the host in `SavedHostStore` and keep legacy recents updated.
+    @discardableResult
+    func noteConnected(_ target: inout DialTarget, fingerprint: String?, hostSupportsAV1: Bool? = nil,
+                       hostSupports10Bit: Bool? = nil, hostSupportsHDR: Bool? = nil,
+                       hostSupportsSurround51: Bool? = nil, hostSupportsSurround71: Bool? = nil) -> SavedHost? {
+        let address = target.host
+        guard !address.isEmpty else { return nil }
+        let dialPort = target.port
         recents = [address] + recents.filter { $0.caseInsensitiveCompare(address) != .orderedSame }
         recents = Array(recents.prefix(8))
         UserDefaults.standard.set(recents, forKey: Self.keys.recents)
 
-        let matchedNearby = chosenNearby ?? nearby.hosts.first {
+        let matchedNearby = target.chosenNearby ?? nearby.hosts.first {
             HostEndpoint.normalizeHost($0.host) == HostEndpoint.normalizeHost(address) && $0.port == dialPort
         }
         let saved = savedHosts.recordConnection(
             host: address,
             port: dialPort,
             fingerprint: fingerprint,
-            pinnedKey: hostKey,
+            pinnedKey: target.hostKey,
             bonjourName: matchedNearby?.name,
             isLaptop: matchedNearby?.isLaptop,
-            settings: activeSettings,
-            updateSettings: persistActiveSettingsOnConnect,
+            settings: target.activeSettings,
+            updateSettings: target.persistActiveSettingsOnConnect,
             hostSupportsAV1: hostSupportsAV1,
             hostSupports10Bit: hostSupports10Bit,
             hostSupportsHDR: hostSupportsHDR,
             hostSupportsSurround51: hostSupportsSurround51,
             hostSupportsSurround71: hostSupportsSurround71
         )
-        persistActiveSettingsOnConnect = false
+        target.persistActiveSettingsOnConnect = false
         if let saved {
-            activeHostID = saved.id
-            activeSettings = saved.settings
+            target.activeHostID = saved.id
+            target.activeSettings = saved.settings
         }
         return saved
     }

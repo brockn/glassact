@@ -68,6 +68,8 @@ final class SystemAudioPlayer: @unchecked Sendable {
     private var scheduledDeadlineUS: UInt64?
     private var lastFeedbackUS: UInt64 = 0
     private var onSendFeedback: (@Sendable (AudioFeedback) -> Void)?
+    /// Playback queue: write silence instead of the decoded block.
+    private var muted = false
 
     init(channelLayout: AudioChannelLayout = .stereo,
          initialConfig: AudioConfig = .default,
@@ -100,6 +102,12 @@ final class SystemAudioPlayer: @unchecked Sendable {
     }
 
     deinit { timer?.cancel() }
+
+    /// Any thread → playback queue. Muted blocks still play (as silence), so
+    /// the device, A/V sync and AUDIO_FEEDBACK carry on unchanged.
+    func setMuted(_ muted: Bool) {
+        queue.async { [self] in self.muted = muted }
+    }
 
     func attach(to engine: ViewerEngine, engineQueue: DispatchQueue? = nil) {
         let offered = receiver.capabilities & channelLayout.allowedCapabilities
@@ -189,6 +197,7 @@ final class SystemAudioPlayer: @unchecked Sendable {
         }
         let block = pcm.withUnsafeMutableBufferPointer { playout.read(nowUS: now, into: $0) }
         if let block, let output {
+            if muted { pcm.withUnsafeMutableBufferPointer { $0.update(repeating: 0) } }
             // Apply click-free ±0.2 % micro-resampling when continuous audio needs
             // gradual drift or buffer-target convergence (throttled to every 2nd block
             // at 5 ms so pitch shift stays ≤ 0.21 %).

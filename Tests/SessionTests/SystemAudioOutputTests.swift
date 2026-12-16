@@ -10,8 +10,10 @@ import Testing
 @Suite struct SystemAudioOutputTests {
     private final class Probe: SystemAudioRendering, @unchecked Sendable {
         let audibleCount = Atomic(0)
+        let playCount = Atomic(0)
         let stopCount = Atomic(0)
         func play(_ pcm: UnsafeBufferPointer<Float>) throws -> Bool {
+            playCount.add(1, ordering: .sequentiallyConsistent)
             if pcm.count == 960 && pcm.contains(where: { abs($0) > 0.01 }) {
                 audibleCount.add(1, ordering: .sequentiallyConsistent)
             }
@@ -143,6 +145,60 @@ import Testing
         viewer.setContentPaused(true)
         #expect(player.nextDeadlineForTesting() == nil)
         #expect(probe.stopCount.load(ordering: .sequentiallyConsistent) == 2)
+    }
+
+    /// A muted session (another Viewer session has the focus) keeps playing
+    /// out, as silence, and is audible again as soon as it's unmuted.
+    @Test func mutedPlayerPlaysSilenceThenResumesAudibly() throws {
+        let clock = Atomic<UInt64>(1_000_000)
+        let link = InProcLink()
+        let viewer = ViewerEngine(transport: link.b)
+        let probe = Probe()
+        let player = SystemAudioPlayer(clock: { clock.load(ordering: .sequentiallyConsistent) },
+                                       useTimer: false) { _ in probe }
+        player.attach(to: viewer)
+        defer { viewer.stopAudio() }
+        let hello = ControlMessage.hello(ver: WireVersion.current, width: 128, height: 64,
+                                         tileSize: 64, pixfmt: PixelFormat.bgra8sRGB,
+                                         caps: WireCaps.systemAudio | WireCaps.audioOpus)
+        viewer.handleControl(Data(hello.encoded()), nowUS: clock.load(ordering: .sequentiallyConsistent))
+        let encoder = try #require(SystemAudioEncoder(codec: .opus))
+        let pcm = stereoTone(frames: 1_440)
+        var sender = SystemAudioPacketizer()
+
+        func sendBurst() {
+            encoder.reset()
+            let now = clock.load(ordering: .sequentiallyConsistent)
+            pcm.withUnsafeBufferPointer { input in
+                encoder.push(input) { bytes, first in
+                    if let data = sender.packet(bytes, codec: .opus, first: first) {
+                        viewer.handleDatagram(data, nowUS: now)
+                    }
+                }
+            }
+        }
+
+        func drainPlayout() throws {
+            let start = clock.load(ordering: .sequentiallyConsistent)
+            for _ in 0..<10 {
+                let due = try #require(player.nextDeadlineForTesting())
+                if due >= start + SystemAudioPlayer.defaultIdleStopDelayUS { return }
+                clock.store(due, ordering: .sequentiallyConsistent)
+                player.driveForTesting()
+            }
+        }
+
+        player.setMuted(true)
+        sendBurst()
+        try drainPlayout()
+        #expect(probe.playCount.load(ordering: .sequentiallyConsistent) > 0)
+        #expect(probe.audibleCount.load(ordering: .sequentiallyConsistent) == 0)
+        #expect(probe.stopCount.load(ordering: .sequentiallyConsistent) == 0)
+
+        player.setMuted(false)
+        sendBurst()
+        try drainPlayout()
+        #expect(probe.audibleCount.load(ordering: .sequentiallyConsistent) > 0)
     }
 
     @Test func slowOutputCreationReanchorsOpeningBurst() throws {

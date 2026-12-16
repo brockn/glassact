@@ -2123,7 +2123,9 @@ built-in Screen Sharing (`RFBEventHelperd`): F1–F16, ⌘H, ⌘Tab, ⌘Space, �
 ⌥⌘8 without ⌃), while leaving Mission Control arrows (⌃↑ / ⌃↓ / ⌃← / ⌃→),
 hardware media/brightness/volume keys, ⌘F5 when local VoiceOver is on, and
 ⌥⌘= / ⌥⌘- / ⌥⌘8 when local Zoom is on to this Mac. The tap disables itself
-whenever the session window loses focus or a local menu opens, tracks
+whenever the session window loses focus or a local menu opens (one tap for
+the Mac however many sessions are open: it captures only for the session
+window that has the keyboard), tracks
 captured key-downs so orphan key-ups pass through, reconciles held chord
 modifiers against the tap event's flags before sending a captured key-down,
 and releases any stale chord modifier against live `NSEvent.modifierFlags` on
@@ -2395,7 +2397,8 @@ Apps/GlassActApps.xcodeproj
   Host/                    thin menu-bar shell over HostShareServer + XPCHostListener: approvals, sign-in, picker, setup, settings
   HostNetworkService/      sandboxed XPC service (`Contents/XPCServices/HostNetworkService.xpc`, #35): links only GlassActHostNetwork
   GlassActAudio-Info.plist universal output-only HAL driver (`Contents/Library/Audio/Plug-Ins/HAL/GlassActAudio.driver`, empty entitlements/profile)
-  Viewer/                  thin window shell over ViewerController + GlassActCanvasView: connect, HUD notices, settings
+  Viewer/                  thin window shell over ViewerController + GlassActCanvasView: connect, HUD notices, settings;
+                           one SessionWindowController per open session (several hosts at once, each in its window)
   iPad/                    thin iPad Viewer (iPadOS 27) over ViewerController + GlassActShareView: connect, HUD controls, sheets
   Shared/                  both apps: About panel, MetricKit crash reporter (§13)
   Signing.xcconfig         (+ git-ignored Signing.local.xcconfig), release.sh
@@ -2687,7 +2690,11 @@ when turned on or allowed from the one-time optional permissions walkthrough
 **Clipboard** (CLIPBOARD, §3.5): each app polls its pasteboard and sends a
 text change to the other side while a session runs. An item a password
 manager marks as concealed, transient or generated (the nspasteboard.org
-markers, `ClipboardSync`) stays on its own Mac in either direction.
+markers, `ClipboardSync`) stays on its own Mac in either direction. With
+several sessions open, the Mac Viewer syncs its one clipboard with the
+focused session only (`FocusGatedPasteboard`): a local copy made meanwhile
+goes to a session when it gets the focus, and an unfocused host's copies are
+dropped, so hosts never overwrite each other.
 
 **Updates** (Sparkle 2.10.0, `Apps/Shared/AppUpdater.swift`, `UpdateChannel`; RELEASING.md):
 - Stable updates (**Pre-release Updates = Off**) read GitHub's
@@ -2872,7 +2879,10 @@ automatic checks.
   container's Application Support path is past a Unix socket path's
   104-byte limit. Other processes reach it by that path without a privacy
   prompt; the CLI finds it from `app.glassact.viewer`, or
-  `GLASSACT_VIEWER_BUNDLE_ID`.
+  `GLASSACT_VIEWER_BUNDLE_ID`. With several sessions open, the one socket
+  drives the focused session (the window that was key last); a session an
+  agent is using keeps the socket until the agent is done, so a click into
+  another window never moves an agent mid-task to another Mac.
 
 **`AgentDriver`:**
 - Uses a computer-use vocabulary: screenshot, zoom, click, drag, scroll, key,

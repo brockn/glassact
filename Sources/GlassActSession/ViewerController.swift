@@ -304,6 +304,19 @@ public final class ViewerController: @unchecked Sendable {
     /// through `session` directly, so its input never counts as the person's.
     public var agentDriver: AgentDriver?
 
+    /// Which of the app's sessions this is, for the shared session log: each
+    /// line this controller writes ends ` sid=<tag>` (none when empty). Set
+    /// before `start`.
+    public var logTag = ""
+
+    private func writeLog(_ kind: String, _ fields: String = "") {
+        SessionLog.shared.write(kind, logTag.isEmpty ? fields : fields + " sid=\(logTag)")
+    }
+
+    /// Silence this session's system audio (another session has the focus)
+    /// without stopping playout, so A/V sync and feedback carry on. Any thread.
+    public func setAudioMuted(_ muted: Bool) { session.setAudioMuted(muted) }
+
     /// Handshake geometry (main thread → engine queue, BEFORE HELLO lands).
     public func setRequestedGeometry(mode: UInt8, widthPoints: Int, heightPoints: Int, scale: Int) {
         updateRequestedVirtualDisplaySize(mode: mode, widthPoints: widthPoints, heightPoints: heightPoints)
@@ -575,7 +588,7 @@ public final class ViewerController: @unchecked Sendable {
     public func logFirstPicture(_ m: SessionMilestones, presentedUS: UInt64) {
         let t0 = sessionStartUS
         func ms(_ us: UInt64) -> String { us == 0 || us < t0 ? "-" : String((us - t0) / 1000) }
-        SessionLog.shared.write("first_picture",
+        self.writeLog("first_picture",
             "presented_ms=\(ms(presentedUS)) ready_ms=\(ms(transportReadyUS)) hello_ms=\(ms(m.firstHelloUS))"
             + " hellos=\(m.hellos) configured_ms=\(ms(m.runningUS)) video_start_ms=\(ms(m.videoStartUS))"
             + " video_rx_ms=\(ms(m.firstVideoRxUS)) video_bytes=\(m.firstVideoBytes) video_sync=\(m.firstVideoSync ? 1 : 0)"
@@ -584,7 +597,7 @@ public final class ViewerController: @unchecked Sendable {
 
     public func start() {
         sessionStartUS = MonotonicClock.nowUS
-        SessionLog.shared.write("session_start", "\(sessionTarget)"
+        self.writeLog("session_start", "\(sessionTarget)"
             + " host_fp=\(session.pinnedHostFingerprint.isEmpty ? "tofu" : String(session.pinnedHostFingerprint.prefix(16)))"
             + " viewer_fp=\(session.viewerFingerprint.prefix(16))"
             + " cursor=\(cursorMode)")
@@ -632,7 +645,7 @@ public final class ViewerController: @unchecked Sendable {
         session.onDisplayList = { [weak self] displays in
             guard let self else { return }
             self.displayPicker.received(displays)
-            SessionLog.shared.write("display_list", "count=\(displays.count) shown=\(self.displayPicker.shownID)"
+            self.writeLog("display_list", "count=\(displays.count) shown=\(self.displayPicker.shownID)"
                 + " visible=\(self.displayPicker.isVisible ? 1 : 0)")
             self.onDisplayList?(displays)
             self.onDisplayPickerChanged?()
@@ -640,7 +653,7 @@ public final class ViewerController: @unchecked Sendable {
         session.onDisplaySelected = { [weak self] result in
             guard let self else { return }
             self.displayPicker.received(result)
-            SessionLog.shared.write("display_selected", "requested=\(result.requestedID) status=\(result.status.rawValue)"
+            self.writeLog("display_selected", "requested=\(result.requestedID) status=\(result.status.rawValue)"
                 + " shown=\(result.displayID) picture=\(result.pictureWidth)x\(result.pictureHeight)")
             self.onDisplaySelected?(result)
             self.onDisplayPickerChanged?()
@@ -907,7 +920,7 @@ public final class ViewerController: @unchecked Sendable {
         let all = g2gSamplesUS
         g2gLock.unlock()
         let s = queue.sync { engine.stats } // once, at session end
-        SessionLog.shared.write("session_end", "reason=\(reason)"
+        self.writeLog("session_end", "reason=\(reason)"
             + " rx_bytes=\(s.bytesIn) dgrams=\(s.datagramsReceived) records_applied=\(s.recordsApplied)"
             + " video_frames=\(s.videoFramesApplied) keyframes=\(s.keyframesApplied)"
             + " malformed=\(s.malformedDatagrams) records_nacked=\(s.recordsRejectedNacked)"
@@ -942,7 +955,7 @@ public final class ViewerController: @unchecked Sendable {
             let engineFields = stats.intervalFields(since: previous ?? stats, seconds: seconds)
             DispatchQueue.main.async {
                 self.telemetryPrevStats = stats
-                SessionLog.shared.write("stats", String(format: "interval_s=%.1f", seconds)
+                self.writeLog("stats", String(format: "interval_s=%.1f", seconds)
                     + " \(engineFields) \(local) codec=\(codec) canvas=\(grid) host_offset_ms=\(offset)")
             }
         }

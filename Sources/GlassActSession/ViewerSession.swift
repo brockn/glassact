@@ -245,6 +245,12 @@ public final class ViewerSession: @unchecked Sendable {
         audioPlayer?.telemetrySnapshot()
     }
 
+    /// Plays silence in place of the host's audio while muted (playout keeps
+    /// running, so unmuting is instant and in sync). Any thread.
+    public func setAudioMuted(_ muted: Bool) {
+        audioPlayer?.setMuted(muted)
+    }
+
     /// The short code both screens show for this host/viewer pair, once the
     /// host's key is known.
     public func verificationCode() -> String? {
