@@ -69,6 +69,20 @@ import Testing
         #expect(MultiSession.cycle(from: 1, in: [entry(1, window: false)], forward: true) == nil)
     }
 
+    /// ⌃⌘] / ⌃⌘[ switch sessions only with two windows open; with one they go to the Host.
+    @Test func sessionShortcutsAreLocalOnlyWithSeveralWindows() {
+        let ctrlCmd = SessionShortcuts.modifiers
+        let shift: UInt = 1 << 17
+        let capsLock: UInt = 1 << 16
+        #expect(SessionShortcuts.isLocal(characters: "]", modifierFlags: ctrlCmd, sessionWindows: 2))
+        #expect(SessionShortcuts.isLocal(characters: "[", modifierFlags: ctrlCmd | capsLock, sessionWindows: 3))
+        #expect(!SessionShortcuts.isLocal(characters: "]", modifierFlags: ctrlCmd, sessionWindows: 1))
+        #expect(!SessionShortcuts.isLocal(characters: "[", modifierFlags: ctrlCmd, sessionWindows: 0))
+        #expect(!SessionShortcuts.isLocal(characters: "]", modifierFlags: ctrlCmd | shift, sessionWindows: 2))
+        #expect(!SessionShortcuts.isLocal(characters: "]", modifierFlags: 1 << 20, sessionWindows: 2))
+        #expect(!SessionShortcuts.isLocal(characters: "p", modifierFlags: ctrlCmd, sessionWindows: 2))
+    }
+
     // MARK: - Titles
 
     @Test func collidingNamesGetTheirAddress() {

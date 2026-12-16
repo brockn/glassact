@@ -752,7 +752,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         case #selector(stopAgent):
             return sessions.contains { $0.agentActive }
         case #selector(selectNextSession), #selector(selectPreviousSession):
-            return sessions.filter { $0.hasWindow }.count > 1
+            return sessionWindowCount > 1
         case #selector(copyViewerFingerprint):
             return !viewerFingerprint.isEmpty
         case #selector(showNewConnectionSheet):
@@ -1003,6 +1003,10 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             showConnectWindow()
         }
     }
+
+    /// Open session windows: Next/Previous Session (⌃⌘] / ⌃⌘[) switch between them when there
+    /// are two or more, and go to the Host otherwise (`SessionShortcuts`).
+    var sessionWindowCount: Int { sessions.filter { $0.hasWindow }.count }
 
     /// Window ▸ Next Session / Previous Session.
     @objc private func selectNextSession() { cycleSessions(forward: true) }

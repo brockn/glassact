@@ -604,10 +604,7 @@ open class GlassActCanvasView: NSView {
               isLocalShortcut?(event) != true else {
             return super.performKeyEquivalent(with: event)
         }
-        keyDown(with: event)
-        // AppKit swallows the key-up of a ⌘ combination; without this the
-        // host would hold the key down.
-        if event.modifierFlags.contains(.command) { keyUp(with: event) }
+        keyDown(with: event) // (which releases a ⌘ combination too: see there)
         return true
     }
 
@@ -615,6 +612,12 @@ open class GlassActCanvasView: NSView {
         guard isInputEnabled else { super.keyDown(with: event); return }
         binding.releaseStaleModifiers(modifierFlags: event.modifierFlags.rawValue)
         binding.sendInput(kind: 5, x: Int(event.keyCode), y: 0, a: flags(event), b: 0)
+        // AppKit swallows the key-up of a ⌘ combination; without this the Host would hold the
+        // key down. That covers both ways one gets here: from performKeyEquivalent, and a press
+        // it left to the menu bar (`isLocalShortcut`) that no menu item took.
+        if event.modifierFlags.contains(.command) {
+            binding.sendInput(kind: 6, x: Int(event.keyCode), y: 0, a: flags(event), b: 0)
+        }
     }
 
     open override func keyUp(with event: NSEvent) {

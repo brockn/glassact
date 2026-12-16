@@ -1610,9 +1610,10 @@ final class SessionWindowController: NSObject, NSWindowDelegate {
         canvas.frame = NSRect(origin: .zero, size: size)
         canvas.autoresizingMask = [.width, .height]
         canvas.onFirstResponderChanged = { [weak self] in self?.app.updateSystemShortcutCapture() }
-        canvas.isLocalShortcut = { event in
+        canvas.isLocalShortcut = { [weak self] event in
             SessionShortcuts.isLocal(characters: event.charactersIgnoringModifiers,
-                                     modifierFlags: event.modifierFlags.rawValue)
+                                     modifierFlags: event.modifierFlags.rawValue,
+                                     sessionWindows: self?.app.sessionWindowCount ?? 0)
         }
         if !sharedWindow && !temporaryLockDisplay {
             canvas.onSizeSettled = { [weak self] settledSize in

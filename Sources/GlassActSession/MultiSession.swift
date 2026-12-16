@@ -121,6 +121,15 @@ public enum SessionShortcuts {
         let relevant = modifierFlags & ((1 << 17) | (1 << 18) | (1 << 19) | (1 << 20)) // ⇧ ⌃ ⌥ ⌘
         return relevant == modifiers && (characters == next || characters == previous)
     }
+
+    /// Whether the Viewer keeps the press for itself: one of them, with more than one session
+    /// window to switch between. With one window the Next/Previous Session items are disabled,
+    /// so the press goes to the Host like any other ⌘ combination: as a press and a release
+    /// (left to AppKit, the release of a ⌘ combination never arrives, and the Host would keep
+    /// the bracket held).
+    public static func isLocal(characters: String?, modifierFlags: UInt, sessionWindows: Int) -> Bool {
+        sessionWindows > 1 && isLocal(characters: characters, modifierFlags: modifierFlags)
+    }
 }
 
 /// The session log is one file per launch; with several sessions, each
