@@ -51,10 +51,11 @@ public final class CGEventInputSink: InputEventSink, @unchecked Sendable {
         if repeated { ev.setIntegerValueField(.keyboardEventAutorepeat, value: 1) }
         // Keep the flags a key carries itself (numeric pad and function on
         // arrows and the like), which an agent's flags may leave out; replacing
-        // them made a ← unlike a real one. Not for modifier keys (54–63): fn's
-        // own flag would keep fn held through its key-up.
-        let own: CGEventFlags = (54...63).contains(Int(code)) ? []
-            : ev.flags.intersection([.maskNumericPad, .maskSecondaryFn])
+        // them made a ← unlike a real one. From a fixed table, not the new
+        // event's flags, which can carry a 🌐 still held in the key source's
+        // state onto every key: then F reached apps as 🌐F (full screen).
+        // (None for modifier keys, 54–63.)
+        let own = CGEventFlags(rawValue: UInt64(KeyModifiers.ownFlags(keyCode: Int(code))))
         // And each held modifier's side, as a keyboard's events carry it: a
         // virtual machine's view goes by those bits (⌘V reached a VM as V
         // without them).

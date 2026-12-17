@@ -275,8 +275,10 @@ public final class ViewerController: @unchecked Sendable {
     /// at this viewer touching the session — an attached agent yields.
     public func sendInput(kind: UInt8, x: Int, y: Int, a: Int, b: Int) {
         agentDriver?.noteHumanInput()
-        held.sent(kind: kind, x: x, y: y, b: b)
-        session.sendInput(kind: kind, x: x, y: y, a: a, b: b)
+        // (🌐 is held back until a key it modifies: see `HeldInput.outgoing`)
+        for e in held.outgoing(kind: kind, x: x, y: y, a: a, b: b) {
+            session.sendInput(kind: e.kind, x: e.x, y: e.y, a: e.a, b: e.b)
+        }
     }
 
     /// Main thread: what this Viewer's person has pressed on the Host and not released (`HeldInput`).
@@ -289,8 +291,8 @@ public final class ViewerController: @unchecked Sendable {
         for e in held.releaseAll() { session.sendInput(kind: e.kind, x: e.x, y: e.y, a: e.a, b: e.b) }
     }
 
-    /// Main thread: release any chord modifier (⌘/⇧/⌥/⌃) still recorded as held on the Host that
-    /// is no longer down in `modifierFlags` (from an `NSEvent` or live hardware modifier state).
+    /// Main thread: release any chord modifier (⌘/⇧/⌥/⌃) or 🌐 still recorded as held on the Host
+    /// that is no longer down in `modifierFlags` (from an `NSEvent` or live hardware modifier state).
     public func releaseStaleModifiers(modifierFlags: UInt) {
         for e in held.releaseStaleModifiers(modifierFlags: modifierFlags) {
             session.sendInput(kind: e.kind, x: e.x, y: e.y, a: e.a, b: e.b)

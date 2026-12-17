@@ -21,6 +21,23 @@ public enum KeyModifiers {
         UInt32(truncatingIfNeeded: modifierFlags & (capsLock | shift | control | option | command | numericPad | function))
     }
 
+    /// The flags key `keyCode` (a Mac virtual key code) carries itself on a keyboard, whatever
+    /// else is held: function (🌐 / fn) on the arrows, F-keys and the Home/End/Page/Forward
+    /// Delete/Help block, numeric pad on the arrows and keypad keys. Never for a letter, so a
+    /// Host that has lost track of 🌐 can't make F into 🌐F (full screen on and off).
+    public static func ownFlags(keyCode: Int) -> UInt32 {
+        switch keyCode {
+        case 123...126: UInt32(function | numericPad)                 // ← → ↓ ↑
+        case 122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111,  // F1–F12
+             105, 107, 113, 106, 64, 79, 80, 90,                      // F13–F20
+             114, 115, 116, 117, 119, 121:                            // Help Home PgUp ⌦ End PgDn
+            UInt32(function)
+        case 65, 67, 69, 71, 75, 76, 78, 81...89, 91, 92:             // keypad
+            UInt32(numericPad)
+        default: 0
+        }
+    }
+
     /// The flags the Host posts a key event with: `forwarded` (what the
     /// Viewer sent) plus the left/right device bit of each modifier key the
     /// Host holds down (`heldKeyCodes`, Mac virtual key codes), as a

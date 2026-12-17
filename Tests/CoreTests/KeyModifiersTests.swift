@@ -101,4 +101,23 @@ import Testing
         // A stale device bit without its side-less flag never yields a held modifier.
         #expect(KeyModifiers.heldChordModifiers(in: 0x08).isEmpty)
     }
+
+    /// The flags a key carries itself, which the Host adds to an injected key: never 🌐 on a
+    /// letter (F would be 🌐F, full screen), 🌐 on the keys a keyboard sends it with.
+    @Test func ownFlagsOfAKey() {
+        let function: UInt32 = 1 << 23, numericPad: UInt32 = 1 << 21
+        #expect(KeyModifiers.ownFlags(keyCode: 3) == 0)              // F
+        #expect(KeyModifiers.ownFlags(keyCode: 0) == 0)              // A
+        #expect(KeyModifiers.ownFlags(keyCode: 49) == 0)             // Space
+        #expect(KeyModifiers.ownFlags(keyCode: 63) == 0)             // 🌐 itself
+        #expect(KeyModifiers.ownFlags(keyCode: 55) == 0)             // ⌘
+        #expect(KeyModifiers.ownFlags(keyCode: 123) == function | numericPad) // ←
+        #expect(KeyModifiers.ownFlags(keyCode: 126) == function | numericPad) // ↑
+        #expect(KeyModifiers.ownFlags(keyCode: 122) == function)     // F1
+        #expect(KeyModifiers.ownFlags(keyCode: 111) == function)     // F12
+        #expect(KeyModifiers.ownFlags(keyCode: 115) == function)     // Home
+        #expect(KeyModifiers.ownFlags(keyCode: 117) == function)     // ⌦
+        #expect(KeyModifiers.ownFlags(keyCode: 83) == numericPad)    // keypad 1
+        #expect(KeyModifiers.ownFlags(keyCode: 76) == numericPad)    // keypad Enter
+    }
 }

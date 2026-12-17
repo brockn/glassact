@@ -64,13 +64,13 @@ struct HeldInputTests {
         held.sent(kind: 5, x: 55, y: 0, b: 0)  // Left ⌘
         held.sent(kind: 5, x: 56, y: 0, b: 0)  // Left ⇧
         held.sent(kind: 5, x: 57, y: 0, b: 0)  // Caps Lock (non-chord)
-        held.sent(kind: 5, x: 63, y: 0, b: 0)  // Fn (non-chord)
+        held.sent(kind: 5, x: 63, y: 0, b: 0)  // Fn (non-chord; still down below)
         held.sent(kind: 5, x: 49, y: 0, b: 0)  // Space (non-chord)
 
-        // Only Right ⌘ + Caps Lock remain active: Left ⌘ (55) and Left ⇧ (56) release progressively.
+        // Only Right ⌘ + Caps Lock (and fn) remain active: Left ⌘ (55) and Left ⇧ (56) release progressively.
         let cmdShiftCaps = Int(Int32(bitPattern: KeyModifiers.forwarded(Self.command | Self.shift | Self.capsLock)))
         let cmdCaps = Int(Int32(bitPattern: KeyModifiers.forwarded(Self.command | Self.capsLock)))
-        #expect(held.releaseStaleModifiers(modifierFlags: Self.rCmd | Self.capsLock) == [
+        #expect(held.releaseStaleModifiers(modifierFlags: Self.rCmd | Self.capsLock | Self.fn) == [
             HeldInput.Event(kind: 6, x: 55, y: 0, a: cmdShiftCaps, b: 0),
             HeldInput.Event(kind: 6, x: 56, y: 0, a: cmdCaps, b: 0),
         ])
@@ -100,5 +100,95 @@ struct HeldInputTests {
         let releases = held.releaseStaleModifiers(modifierFlags: 0)
         #expect(releases == [HeldInput.Event(kind: 6, x: 55, y: 0, a: 0, b: 0)])
         #expect(held.keys.isEmpty)
+    }
+
+    // MARK: 🌐 / fn
+
+    static let fn: UInt = 1 << 23
+    static let fnFlags = Int(1 << 23)
+
+    @Test func aLoneGlobeTapNeverReachesTheHost() {
+        var held = HeldInput()
+        #expect(held.outgoing(kind: 5, x: 63, y: 0, a: Self.fnFlags, b: 0).isEmpty)
+        #expect(held.globePending)
+        #expect(held.outgoing(kind: 6, x: 63, y: 0, a: 0, b: 0).isEmpty)
+        #expect(!held.globePending && held.keys.isEmpty)
+    }
+
+    @Test func globeGoesWithTheKeyItModifies() {
+        var held = HeldInput()
+        #expect(held.outgoing(kind: 5, x: 63, y: 0, a: Self.fnFlags, b: 0).isEmpty)
+        // F with 🌐 held: 🌐's press first, then F's.
+        #expect(held.outgoing(kind: 5, x: 3, y: 0, a: Self.fnFlags, b: 0) ==
+                [HeldInput.Event(kind: 5, x: 63, y: 0, a: Self.fnFlags, b: 0),
+                 HeldInput.Event(kind: 5, x: 3, y: 0, a: Self.fnFlags, b: 0)])
+        #expect(held.outgoing(kind: 6, x: 3, y: 0, a: Self.fnFlags, b: 0) ==
+                [HeldInput.Event(kind: 6, x: 3, y: 0, a: Self.fnFlags, b: 0)])
+        // A second key under the same 🌐 doesn't press it again.
+        #expect(held.outgoing(kind: 5, x: 123, y: 0, a: Self.fnFlags, b: 0).count == 1)
+        _ = held.outgoing(kind: 6, x: 123, y: 0, a: Self.fnFlags, b: 0)
+        // A repeated 🌐 down (another flags-changed) is not sent again either.
+        #expect(held.outgoing(kind: 5, x: 63, y: 0, a: Self.fnFlags, b: 0).isEmpty)
+        #expect(held.outgoing(kind: 6, x: 63, y: 0, a: 0, b: 0) ==
+                [HeldInput.Event(kind: 6, x: 63, y: 0, a: 0, b: 0)])
+        #expect(held.keys.isEmpty && !held.globePending)
+    }
+
+    @Test func aModifierAloneDoesNotSendGlobe() {
+        var held = HeldInput()
+        _ = held.outgoing(kind: 5, x: 63, y: 0, a: Self.fnFlags, b: 0)
+        let ctrl = Int(1 << 18)
+        // ⌃ goes as usual; 🌐 still waits for a key it modifies.
+        #expect(held.outgoing(kind: 5, x: 59, y: 0, a: Self.fnFlags | ctrl, b: 0) ==
+                [HeldInput.Event(kind: 5, x: 59, y: 0, a: Self.fnFlags | ctrl, b: 0)])
+        #expect(held.globePending)
+        // 🌐⌃F: 🌐's press carries ⌃ (held) and 🌐, not F's own flags.
+        let keypad = Int(1 << 21)
+        #expect(held.outgoing(kind: 5, x: 3, y: 0, a: Self.fnFlags | ctrl | keypad, b: 0) ==
+                [HeldInput.Event(kind: 5, x: 63, y: 0, a: Self.fnFlags | ctrl, b: 0),
+                 HeldInput.Event(kind: 5, x: 3, y: 0, a: Self.fnFlags | ctrl | keypad, b: 0)])
+    }
+
+    @Test func aMouseClickDoesNotSendGlobe() {
+        var held = HeldInput()
+        _ = held.outgoing(kind: 5, x: 63, y: 0, a: Self.fnFlags, b: 0)
+        #expect(held.outgoing(kind: 2, x: 10, y: 10, a: 1, b: 0).count == 1)
+        #expect(held.globePending && !held.keys.contains(63))
+    }
+
+    @Test func aStuckGlobeIsReleasedOnTheNextEventWithoutIt() {
+        var held = HeldInput()
+        _ = held.outgoing(kind: 5, x: 63, y: 0, a: Self.fnFlags, b: 0)
+        _ = held.outgoing(kind: 5, x: 3, y: 0, a: Self.fnFlags, b: 0)
+        _ = held.outgoing(kind: 6, x: 3, y: 0, a: Self.fnFlags, b: 0)
+        // (🌐's release went elsewhere)
+        #expect(held.releaseStaleModifiers(modifierFlags: Self.fn).isEmpty)
+        #expect(held.keys == [63])
+        #expect(held.releaseStaleModifiers(modifierFlags: 0) ==
+                [HeldInput.Event(kind: 6, x: 63, y: 0, a: 0, b: 0)])
+        #expect(held.keys.isEmpty)
+        // ⌘ held stays held, and the 🌐 release carries it.
+        _ = held.outgoing(kind: 5, x: 55, y: 0, a: Int(Self.command), b: 0)
+        _ = held.outgoing(kind: 5, x: 63, y: 0, a: Int(Self.command) | Self.fnFlags, b: 0)
+        _ = held.outgoing(kind: 5, x: 3, y: 0, a: Int(Self.command) | Self.fnFlags, b: 0)
+        #expect(held.releaseStaleModifiers(modifierFlags: Self.lCmd) ==
+                [HeldInput.Event(kind: 6, x: 63, y: 0, a: Int(Self.command), b: 0)])
+        #expect(held.keys == [55, 3])
+    }
+
+    @Test func aPendingGlobeIsDroppedWhenEventsShowItUp() {
+        var held = HeldInput()
+        _ = held.outgoing(kind: 5, x: 63, y: 0, a: Self.fnFlags, b: 0)
+        #expect(held.releaseStaleModifiers(modifierFlags: 0).isEmpty)
+        #expect(!held.globePending)
+        // F now goes alone.
+        #expect(held.outgoing(kind: 5, x: 3, y: 0, a: 0, b: 0) == [HeldInput.Event(kind: 5, x: 3, y: 0, a: 0, b: 0)])
+    }
+
+    @Test func releaseAllDropsAPendingGlobe() {
+        var held = HeldInput()
+        _ = held.outgoing(kind: 5, x: 63, y: 0, a: Self.fnFlags, b: 0)
+        #expect(held.releaseAll().isEmpty)
+        #expect(!held.globePending)
     }
 }

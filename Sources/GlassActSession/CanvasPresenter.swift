@@ -453,8 +453,9 @@ final class CanvasSessionBinding {
         if let controller {
             controller.sendInput(kind: kind, x: x, y: y, a: a, b: b)
         } else {
-            sessionHeld.sent(kind: kind, x: x, y: y, b: b)
-            session.sendInput(kind: kind, x: x, y: y, a: a, b: b)
+            for e in sessionHeld.outgoing(kind: kind, x: x, y: y, a: a, b: b) {
+                session.sendInput(kind: e.kind, x: e.x, y: e.y, a: e.a, b: e.b)
+            }
         }
     }
 
